@@ -2,6 +2,7 @@ import type { TmuxLaunchResult } from './tmux.js'
 // @env node
 import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
+import { constants } from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
@@ -13,7 +14,7 @@ import {
   isCmuxEnvironment,
   launchCmuxHud,
 } from './cmux.js'
-import { recordHudLaunchFailure } from './diagnostics.js'
+import { codexExitMessage, recordHudLaunchFailure } from './diagnostics.js'
 import { findExecutable } from './process.js'
 import {
   acquireSessionDiscoveryLock,
@@ -313,6 +314,14 @@ export async function launchCodex(options: LaunchOptions): Promise<LaunchResult>
       return { ...hud, backend: 'tmux', exitCode: result.status ?? 1 }
     }
     const launched = launchNewTmuxSession(tmuxOptions, runner)
+    const code = launched.codexExitCode
+    if (code !== undefined && code > 0 && code < 128) {
+      const error = codexExitMessage(code, env)
+      recordHudLaunchFailure({ cwd: options.cwd, backend: 'codex', error }, env)
+      process.stderr.write(`Codex HUD: ${error}\n`)
+    }
+    if (code !== undefined)
+      removeFile(bindingPath)
     return { ...launched, backend: 'tmux' }
   }
   catch (error) {
@@ -366,7 +375,7 @@ export async function runCodexChild(
       resolve(code)
     }
     child.once('error', () => finish(1))
-    child.once('exit', code => finish(code ?? 1))
+    child.once('exit', (code, signal) => finish(code ?? (signal ? 128 + constants.signals[signal] : 1)))
   })
   if (bindingPath && requestedSessionId && !requestedSession) {
     // An explicit resume target is authoritative even before its rollout appears.
@@ -447,7 +456,11 @@ export async function runCodexChild(
   if (bindingPath) {
     fs.rmSync(bindingPath, { force: true })
   }
-  if (sessionName && process.env.TMUX) {
+  // The foreground launcher needs the tmux pane's exit status before teardown.
+  if (sessionName && env.TMUX && !waitForClient) {
+    if (exitCode > 0 && exitCode < 128) {
+      recordHudLaunchFailure({ cwd, backend: 'codex', error: codexExitMessage(exitCode, env) }, env)
+    }
     const cleanup = spawn('tmux', ['kill-session', '-t', sessionName], {
       detached: true,
       stdio: 'ignore',

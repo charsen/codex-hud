@@ -16,27 +16,29 @@ function result(status = 0, stdout = ''): SpawnSyncReturns<string> {
   }
 }
 
-function recordingRunner(outputs: SpawnSyncReturns<string>[] = []): { runner: TmuxRunner, calls: string[][] } {
+function recordingRunner(
+  outputs: SpawnSyncReturns<string>[] = [],
+  paneStatus = '0:',
+): { runner: TmuxRunner, calls: string[][] } {
   const calls: string[][] = []
   return {
     calls,
     runner: {
       run(args) {
         calls.push(args)
-        return outputs.shift() ?? result()
+        const output = outputs.shift()
+        if (output)
+          return output
+        if (args.includes('new-session'))
+          return result(0, '%1\n')
+        if (args[0] === 'split-window')
+          return result(0, '%2\n')
+        if (args[0] === 'display-message')
+          return result(0, `${paneStatus}\n`)
+        return result(args[0] === 'has-session' ? 1 : 0)
       },
     },
   }
-}
-
-function newSessionOutputs(options: { attached?: boolean, privateSocket?: boolean } = {}): SpawnSyncReturns<string>[] {
-  return [
-    ...(!options.privateSocket ? [result(1)] : []),
-    ...Array.from({ length: 11 }, () => result()),
-    result(0, '%2\n'),
-    result(),
-    ...(options.attached ? [result()] : []),
-  ]
 }
 
 const options = {
@@ -81,7 +83,7 @@ describe('tmux launcher', () => {
   })
 
   it('creates a detached session with Codex and HUD panes', () => {
-    const { runner, calls } = recordingRunner(newSessionOutputs())
+    const { runner, calls } = recordingRunner()
     const launched = launchNewTmuxSession({ ...options, env: {} }, runner)
     expect(launched.sessionName).toMatch(/^codex-hud-my-project-/)
     expect(launched.hudPaneId).toBe('%2')
@@ -118,14 +120,25 @@ describe('tmux launcher', () => {
   })
 
   it('attaches the terminal before interactive Codex performs terminal detection', () => {
-    const { runner, calls } = recordingRunner(newSessionOutputs({ attached: true }))
-    launchNewTmuxSession({ ...options, detached: false, sessionPath: undefined, env: {} }, runner)
+    const { runner, calls } = recordingRunner()
+    const launched = launchNewTmuxSession({ ...options, detached: false, sessionPath: undefined, env: {} }, runner)
     expect(calls.find(call => call[0] === 'new-session')?.at(-1)).toContain('--wait-for-client')
     expect(calls.some(call => call[0] === 'attach-session')).toBe(true)
+    expect(launched.exitCode).toBe(0)
+    expect(calls.some(call => call[0] === 'kill-session')).toBe(false)
+  })
+
+  it('returns the exited Codex pane status instead of the successful tmux detach status', () => {
+    const { runner, calls } = recordingRunner([], '1:23')
+    const launched = launchNewTmuxSession({ ...options, detached: false, env: {} }, runner)
+    expect(launched).toMatchObject({ exitCode: 23, codexExitCode: 23 })
+    expect(calls).toContainEqual(['set-option', '-p', '-t', '%1', 'remain-on-exit', 'on'])
+    expect(calls).toContainEqual(['set-hook', '-p', '-t', '%1', 'pane-died', `detach-client -s ${launched.sessionName}`])
+    expect(calls.at(-1)).toEqual(['kill-session', '-t', launched.sessionName])
   })
 
   it('starts an isolated tmux server without loading the user tmux config', () => {
-    const { runner, calls } = recordingRunner(newSessionOutputs({ privateSocket: true }))
+    const { runner, calls } = recordingRunner()
     const launched = launchNewTmuxSession({
       ...options,
       env: {},

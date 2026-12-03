@@ -371,6 +371,9 @@ codex-hud hud-version
 
 常见情况：
 
+如果 HUD 管理的 tmux 窗口在启动时退出，原终端会显示 Codex 的退出码。
+运行 `codex --no-hud` 可查看原生错误，`codex-hud doctor` 会检查本地 app-server 的控制 socket 是否指向丢失的文件。
+
 HUD 停留在旧会话时，确认该 HUD renderer 的绑定文件，再执行
 `codex-hud bind --session-binding <绑定文件> --session-id <主会话UUID> --cwd <项目目录>`。
 

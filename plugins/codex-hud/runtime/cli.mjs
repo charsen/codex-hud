@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-import { $ as getConfigPath, A as RolloutParser, B as evaluateUsageTrust, C as readSessionBinding, D as waitForRootSessionById, E as waitForNewRootSession, F as readConfiguredExternalUsage, G as hasTrustedOpenAiAuth, H as findExecutable, I as resolveUsageData, J as isOfficialOpenAIEndpoint, K as findCodexLogDatabase, M as persistRolloutRateLimits, N as readLatestLoggedRateLimits, O as writeSessionBinding, Q as getCodexHome, R as refreshAccountUsage, S as findRootSessionById, T as snapshotRootSessions, U as shellCommand, V as HUD_VERSION, W as shellQuote, Z as resolveSessionEndpoint, _ as DEFAULT_GENERAL_EXTERNAL_USAGE_QUERY, b as createSessionBindingPath, c as renderHud, et as getHudStateDirectory, f as loadConfig, g as DEFAULT_CONFIG, h as rawConfigVersion, j as inspectLoggedRateLimitTargets, k as findActiveSession, m as applyConfigMigrations, q as inspectCodexLogSchema, t as buildHudState, tt as getLegacyStateDirectory, v as LATE_DISCOVERY_GRACE_MS, w as sessionClaimGuard, x as findLateRootSession, y as acquireSessionDiscoveryLock, z as selectAccountUsage } from "./state-CmiupMn2.mjs";
+import { $ as getConfigPath, A as RolloutParser, B as evaluateUsageTrust, C as readSessionBinding, D as waitForRootSessionById, E as waitForNewRootSession, F as readConfiguredExternalUsage, G as hasTrustedOpenAiAuth, H as findExecutable, I as resolveUsageData, J as isOfficialOpenAIEndpoint, K as findCodexLogDatabase, M as persistRolloutRateLimits, N as readLatestLoggedRateLimits, O as writeSessionBinding, Q as getCodexHome, R as refreshAccountUsage, S as findRootSessionById, T as snapshotRootSessions, U as shellCommand, V as HUD_VERSION, W as shellQuote, Z as resolveSessionEndpoint, _ as DEFAULT_GENERAL_EXTERNAL_USAGE_QUERY, b as createSessionBindingPath, c as renderHud, et as getHudStateDirectory, f as loadConfig, g as DEFAULT_CONFIG, h as rawConfigVersion, j as inspectLoggedRateLimitTargets, k as findActiveSession, m as applyConfigMigrations, q as inspectCodexLogSchema, t as buildHudState, tt as getLegacyStateDirectory, v as LATE_DISCOVERY_GRACE_MS, w as sessionClaimGuard, x as findLateRootSession, y as acquireSessionDiscoveryLock, z as selectAccountUsage } from "./state-ClljRf2-.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import process$1, { stdin, stdout } from "node:process";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import os from "node:os";
+import os, { constants } from "node:os";
 import { styleText } from "node:util";
 import l__default from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -2364,6 +2364,24 @@ function resolveHubCommand(args) {
 //#endregion
 //#region src/runtime/diagnostics.ts
 const FAILURE_LOG = "launch-errors.jsonl";
+function codexControlSocketState(env = process$1.env) {
+	const socket = path.join(getCodexHome(env), "app-server-control", "app-server-control.sock");
+	try {
+		if (fs.statSync(socket).isSocket()) return "present";
+		return "unavailable";
+	} catch (error) {
+		if (error.code !== "ENOENT") return "unavailable";
+		try {
+			return fs.lstatSync(socket).isSymbolicLink() ? "dangling" : "unavailable";
+		} catch {
+			return "absent";
+		}
+	}
+}
+function codexExitMessage(code, env = process$1.env) {
+	if (codexControlSocketState(env) === "dangling") return `Codex exited with status ${code}. The local Codex app-server control socket points to a missing file. Restart the Codex daemon after saving active sessions.`;
+	return `Codex exited with status ${code}. Use codex --no-hud to see the native error.`;
+}
 function failurePath(env = process$1.env) {
 	return path.join(getHudStateDirectory(env), FAILURE_LOG);
 }
@@ -2504,23 +2522,46 @@ function launchNewTmuxSession(options, runner = createTmuxRunner(options.env, op
 			sessionName
 		]);
 	}
-	ensureSuccess(runner.run([
+	const created = runner.run([
 		...options.socketPath ? ["-f", os.devNull] : [],
 		"new-session",
 		"-d",
+		"-P",
+		"-F",
+		"#{pane_id}",
 		"-s",
 		sessionName,
 		"-c",
 		options.cwd,
 		internalCommand
-	]), "tmux new-session");
-	runner.run([
-		"set-option",
-		"-t",
-		sessionName,
-		"remain-on-exit",
-		"off"
 	]);
+	ensureSuccess(created, "tmux new-session");
+	const codexPane = created.stdout.trim();
+	if (!options.detached) try {
+		ensureSuccess(runner.run([
+			"set-option",
+			"-p",
+			"-t",
+			codexPane,
+			"remain-on-exit",
+			"on"
+		]), "tmux retain Codex pane");
+		ensureSuccess(runner.run([
+			"set-hook",
+			"-p",
+			"-t",
+			codexPane,
+			"pane-died",
+			`detach-client -s ${sessionName}`
+		]), "tmux register Codex exit hook");
+	} catch (error) {
+		runner.run([
+			"kill-session",
+			"-t",
+			sessionName
+		]);
+		throw error;
+	}
 	runner.run([
 		"set-option",
 		"-t",
@@ -2627,11 +2668,30 @@ function launchNewTmuxSession(options, runner = createTmuxRunner(options.env, op
 			"-t",
 			sessionName
 		], "inherit");
+		const pane = runner.run([
+			"display-message",
+			"-p",
+			"-t",
+			codexPane,
+			"#{pane_dead}:#{pane_dead_status}"
+		]);
+		const dead = pane.status === 0 && pane.stdout.trim().match(/^1:(\d*)$/);
+		const codexExitCode = dead ? Number.parseInt(dead[1] || "1", 10) : void 0;
+		if (dead || attached.status !== 0) {
+			if (runner.run([
+				"kill-session",
+				"-t",
+				sessionName
+			]).status === 0 && options.socketPath) try {
+				fs.rmSync(options.socketPath, { force: true });
+			} catch {}
+		}
 		return {
 			sessionName,
 			hudPaneId,
 			socketPath: options.socketPath ?? null,
-			exitCode: attached.status ?? 1
+			exitCode: codexExitCode ?? attached.status ?? 1,
+			codexExitCode
 		};
 	}
 	return {
@@ -2866,8 +2926,20 @@ async function launchCodex(options) {
 				exitCode: result.status ?? 1
 			};
 		}
+		const launched = launchNewTmuxSession(tmuxOptions, runner);
+		const code = launched.codexExitCode;
+		if (code !== void 0 && code > 0 && code < 128) {
+			const error = codexExitMessage(code, env);
+			recordHudLaunchFailure({
+				cwd: options.cwd,
+				backend: "codex",
+				error
+			}, env);
+			process$1.stderr.write(`Codex HUD: ${error}\n`);
+		}
+		if (code !== void 0) removeFile(bindingPath);
 		return {
-			...launchNewTmuxSession(tmuxOptions, runner),
+			...launched,
 			backend: "tmux"
 		};
 	} catch (error) {
@@ -2909,7 +2981,7 @@ async function runCodexChild(args, sessionName, waitForClient = false, cwd = pro
 			resolve(code);
 		};
 		child.once("error", () => finish(1));
-		child.once("exit", (code) => finish(code ?? 1));
+		child.once("exit", (code, signal) => finish(code ?? (signal ? 128 + constants.signals[signal] : 1)));
 	});
 	if (bindingPath && requestedSessionId && !requestedSession) {
 		const rolloutPath = await waitForRootSessionById(cwd, requestedSessionId, codexHome, discoveryController.signal);
@@ -2951,14 +3023,21 @@ async function runCodexChild(args, sessionName, waitForClient = false, cwd = pro
 	}
 	const exitCode = await exitCodePromise;
 	if (bindingPath) fs.rmSync(bindingPath, { force: true });
-	if (sessionName && process$1.env.TMUX) spawn("tmux", [
-		"kill-session",
-		"-t",
-		sessionName
-	], {
-		detached: true,
-		stdio: "ignore"
-	}).unref();
+	if (sessionName && env.TMUX && !waitForClient) {
+		if (exitCode > 0 && exitCode < 128) recordHudLaunchFailure({
+			cwd,
+			backend: "codex",
+			error: codexExitMessage(exitCode, env)
+		}, env);
+		spawn("tmux", [
+			"kill-session",
+			"-t",
+			sessionName
+		], {
+			detached: true,
+			stdio: "ignore"
+		}).unref();
+	}
 	return exitCode;
 }
 function defaultClientProbe(sessionName) {
@@ -3250,6 +3329,7 @@ async function main(args = process$1.argv.slice(2)) {
 				rows: process$1.stdout.rows ?? null
 			},
 			shimRecursion: codex === cliPath,
+			codexControlSocket: codexControlSocketState(),
 			latestLaunchFailure: readLatestHudLaunchFailure()
 		};
 		if (args.includes("--json")) console.log(JSON.stringify(report, null, 2));
@@ -3269,8 +3349,9 @@ async function main(args = process$1.argv.slice(2)) {
 			console.log(`Usage: ${report.usage.visible ? report.usage.source ?? "available" : `hidden (${report.usage.hiddenReason})`} · trust ${report.usage.trust}`);
 			console.log(`Managed runtime: ${report.managedInstallDetails.runtimeComplete ? "complete" : "incomplete"} · version ${report.managedInstallDetails.hudVersionMatches === null ? "unavailable" : report.managedInstallDetails.hudVersionMatches ? "ok" : "mismatch"} · checksums ${report.managedInstallDetails.checksumsValid === null ? "unavailable" : report.managedInstallDetails.checksumsValid ? "ok" : "mismatch"}`);
 			if (report.shimRecursion) console.log("Warning: Codex executable resolves to the Codex HUD CLI itself.");
+			if (report.codexControlSocket === "dangling") console.log("Warning: The local Codex app-server control socket points to a missing file.");
 			if (report.latestLaunchFailure) {
-				console.log(`Last HUD startup failure: ${report.latestLaunchFailure.backend} · ${report.latestLaunchFailure.error}`);
+				console.log(`Last startup failure: ${report.latestLaunchFailure.backend} · ${report.latestLaunchFailure.error}`);
 				console.log(`  ${report.latestLaunchFailure.cwd} · ${report.latestLaunchFailure.timestamp}`);
 			}
 		}

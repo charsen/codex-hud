@@ -371,6 +371,10 @@ codex-hud hud-version
 
 Common cases:
 
+If Codex exits during startup in a HUD-managed tmux window, the original terminal
+shows the Codex exit status. Run `codex --no-hud` to see the native error and
+`codex-hud doctor` to check for a dangling local app-server control socket.
+
 For a HUD stuck on an older conversation, repair its confirmed binding with
 `codex-hud bind --session-binding <binding-file> --session-id <root-UUID> --cwd <project>`.
 When invoked by a Codex tool, `--session-id` defaults to `CODEX_THREAD_ID`.

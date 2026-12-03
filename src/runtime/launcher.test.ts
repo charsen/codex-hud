@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { readLatestHudLaunchFailure } from './diagnostics.js'
 import {
   explicitResumeSessionId,
   installTerminationCleanup,
@@ -192,6 +193,28 @@ describe('non-interfering launcher', () => {
     expect(calls.every(call => call.startsWith(`-S ${launched.socketPath} `))).toBe(true)
     expect(calls.some(call => call.includes(`-f ${os.devNull} new-session`))).toBe(true)
     expect(calls.some(call => call.includes('has-session'))).toBe(false)
+  })
+
+  it('reports the native startup failure with the original exit status after tmux detaches', async () => {
+    const { cwd, env, output } = fixture([
+      'case " $* " in',
+      '  *" new-session "*) printf "%%1\\n" ;;',
+      '  *" split-window "*) printf "%%2\\n" ;;',
+      '  *" display-message "*) printf "1:23\\n" ;;',
+      'esac',
+      'exit 0',
+    ].join('\n'))
+    const warn = vi.spyOn(process.stderr, 'write').mockReturnValue(true)
+    try {
+      const launched = await launchCodex({ cwd, env, codexArgs: [], height: 8, detached: false, noHud: false })
+      expect(launched).toMatchObject({ backend: 'tmux', exitCode: 23 })
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('Codex exited with status 23'))
+      expect(readLatestHudLaunchFailure(env)).toMatchObject({ backend: 'codex', cwd })
+      expect(fs.existsSync(output)).toBe(false)
+    }
+    finally {
+      warn.mockRestore()
+    }
   })
 
   it('uses a native cmux split without wrapping Codex in tmux', async () => {

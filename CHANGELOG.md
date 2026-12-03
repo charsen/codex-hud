@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## 0.10.11 - 2026-12-03
+
+### Fixed
+
+- Keep the native Codex exit status when a foreground tmux session closes. Show a startup diagnostic in the original terminal, including a missing app-server control socket target when detected.
+
+---
+
+### 修复
+
+- 前台 tmux 会话结束时保留 Codex 的退出码，在原终端显示启动失败原因。发现 app-server 控制 socket 指向丢失文件时明确提示。
+
 ## 0.10.10 - 2026-10-26
 
 ### Fixed

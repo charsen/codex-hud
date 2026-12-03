@@ -24,7 +24,7 @@ import { loadConfig } from './config/load.js'
 import { getCodexHome, getConfigPath } from './config/paths.js'
 import { auditCmuxOwnership, cmuxAvailable, createCmuxRunner, isCmuxEnvironment } from './runtime/cmux.js'
 import { resolveHubCommand } from './runtime/command.js'
-import { readLatestHudLaunchFailure } from './runtime/diagnostics.js'
+import { codexControlSocketState, readLatestHudLaunchFailure } from './runtime/diagnostics.js'
 import { launchCodex, runCodexChild } from './runtime/launcher.js'
 import { DEFAULT_HUD_MAX_HEIGHT, INITIAL_HUD_PANE_HEIGHT } from './runtime/pane-size.js'
 import { shouldBypassHud } from './runtime/passthrough.js'
@@ -302,6 +302,7 @@ async function main(args = process.argv.slice(2)): Promise<void> {
         rows: process.stdout.rows ?? null,
       },
       shimRecursion: codex === cliPath,
+      codexControlSocket: codexControlSocketState(),
       latestLaunchFailure: readLatestHudLaunchFailure(),
     }
     if (args.includes('--json')) {
@@ -324,8 +325,10 @@ async function main(args = process.argv.slice(2)): Promise<void> {
       console.log(`Managed runtime: ${report.managedInstallDetails.runtimeComplete ? 'complete' : 'incomplete'} · version ${report.managedInstallDetails.hudVersionMatches === null ? 'unavailable' : report.managedInstallDetails.hudVersionMatches ? 'ok' : 'mismatch'} · checksums ${report.managedInstallDetails.checksumsValid === null ? 'unavailable' : report.managedInstallDetails.checksumsValid ? 'ok' : 'mismatch'}`)
       if (report.shimRecursion)
         console.log('Warning: Codex executable resolves to the Codex HUD CLI itself.')
+      if (report.codexControlSocket === 'dangling')
+        console.log('Warning: The local Codex app-server control socket points to a missing file.')
       if (report.latestLaunchFailure) {
-        console.log(`Last HUD startup failure: ${report.latestLaunchFailure.backend} · ${report.latestLaunchFailure.error}`)
+        console.log(`Last startup failure: ${report.latestLaunchFailure.backend} · ${report.latestLaunchFailure.error}`)
         console.log(`  ${report.latestLaunchFailure.cwd} · ${report.latestLaunchFailure.timestamp}`)
       }
     }
