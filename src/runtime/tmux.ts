@@ -34,6 +34,7 @@ export interface TmuxLaunchResult {
   hudPaneId: string | null
   socketPath: string | null
   exitCode: number
+  codexExitCode?: number
 }
 
 export function createTmuxRunner(
@@ -153,6 +154,9 @@ export function launchNewTmuxSession(
     ...(options.socketPath ? ['-f', os.devNull] : []),
     'new-session',
     '-d',
+    '-P',
+    '-F',
+    '#{pane_id}',
     '-s',
     sessionName,
     '-c',
@@ -160,7 +164,26 @@ export function launchNewTmuxSession(
     internalCommand,
   ])
   ensureSuccess(created, 'tmux new-session')
-  runner.run(['set-option', '-t', sessionName, 'remain-on-exit', 'off'])
+  const codexPane = created.stdout.trim()
+  if (!options.detached) {
+    // Retain only the Codex pane until the outer launcher reads its status.
+    // The hook returns to the terminal even when Codex exits before drawing.
+    try {
+      ensureSuccess(runner.run(['set-option', '-p', '-t', codexPane, 'remain-on-exit', 'on']), 'tmux retain Codex pane')
+      ensureSuccess(runner.run([
+        'set-hook',
+        '-p',
+        '-t',
+        codexPane,
+        'pane-died',
+        `detach-client -s ${sessionName}`,
+      ]), 'tmux register Codex exit hook')
+    }
+    catch (error) {
+      runner.run(['kill-session', '-t', sessionName])
+      throw error
+    }
+  }
   runner.run(['set-option', '-t', sessionName, 'pane-border-status', 'off'])
   runner.run(['set-option', '-t', sessionName, 'status', 'off'])
   // Let tmux own wheel scrolling and pane selection in HUD-managed sessions.
@@ -211,11 +234,28 @@ export function launchNewTmuxSession(
 
   if (!options.detached) {
     const attached = runner.run(['attach-session', '-t', sessionName], 'inherit')
+    const pane = runner.run(['display-message', '-p', '-t', codexPane, '#{pane_dead}:#{pane_dead_status}'])
+    const dead = pane.status === 0 && pane.stdout.trim().match(/^1:(\d*)$/)
+    const codexExitCode = dead ? Number.parseInt(dead[1] || '1', 10) : undefined
+    // A user detach with a live pane leaves Codex running. A dead pane or an
+    // unsuccessful attach belongs to this launcher and can be cleaned up here.
+    if (dead || attached.status !== 0) {
+      const killed = runner.run(['kill-session', '-t', sessionName])
+      if (killed.status === 0 && options.socketPath) {
+        try {
+          fs.rmSync(options.socketPath, { force: true })
+        }
+        catch {
+          // Socket cleanup cannot replace the Codex exit or launch it again.
+        }
+      }
+    }
     return {
       sessionName,
       hudPaneId,
       socketPath: options.socketPath ?? null,
-      exitCode: attached.status ?? 1,
+      exitCode: codexExitCode ?? attached.status ?? 1,
+      codexExitCode,
     }
   }
 

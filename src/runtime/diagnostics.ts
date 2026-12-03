@@ -2,10 +2,37 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
-import { getHudStateDirectory } from '../config/paths.js'
+import { getCodexHome, getHudStateDirectory } from '../config/paths.js'
 
 const FAILURE_LOG = 'launch-errors.jsonl'
 const MAX_FAILURE_LOG_BYTES = 256 * 1024
+
+export function codexControlSocketState(env: NodeJS.ProcessEnv = process.env): 'absent' | 'dangling' | 'present' | 'unavailable' {
+  const socket = path.join(getCodexHome(env), 'app-server-control', 'app-server-control.sock')
+  try {
+    if (fs.statSync(socket).isSocket())
+      return 'present'
+    return 'unavailable'
+  }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
+      return 'unavailable'
+    try {
+      return fs.lstatSync(socket).isSymbolicLink() ? 'dangling' : 'unavailable'
+    }
+    catch {
+      return 'absent'
+    }
+  }
+}
+
+export function codexExitMessage(code: number, env: NodeJS.ProcessEnv = process.env): string {
+  const controlSocket = codexControlSocketState(env)
+  if (controlSocket === 'dangling') {
+    return `Codex exited with status ${code}. The local Codex app-server control socket points to a missing file. Restart the Codex daemon after saving active sessions.`
+  }
+  return `Codex exited with status ${code}. Use codex --no-hud to see the native error.`
+}
 
 export interface HudLaunchFailure {
   timestamp: string
