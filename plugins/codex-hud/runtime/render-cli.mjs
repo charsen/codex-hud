@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { A as RolloutParser, B as evaluateUsageTrust, C as readSessionBinding, F as readConfiguredExternalUsage, G as hasTrustedOpenAiAuth, J as isOfficialOpenAIEndpoint, L as readCachedAccountUsage, M as persistRolloutRateLimits, N as readLatestLoggedRateLimits, O as writeSessionBinding, P as readCachedConfiguredExternalUsage, R as refreshAccountUsage, V as HUD_VERSION, X as resolveProcessSession, Y as resolveProcessEndpoint, Z as resolveSessionEndpoint, a as resizeCmuxPane, c as renderHud, d as sliceAnsi, f as loadConfig, i as readCmuxPaneGeometry, k as findActiveSession, l as truncateAnsi, n as desiredPaneHeight, o as resizeHudPane, p as reloadConfig, r as hudRenderHeight, s as settleCmuxPaneHeight, t as buildHudState, u as visibleWidth } from "./state-ClljRf2-.mjs";
+import { A as RolloutParser, B as evaluateUsageTrust, C as readSessionBinding, F as readConfiguredExternalUsage, G as hasTrustedOpenAiAuth, J as isOfficialOpenAIEndpoint, L as readCachedAccountUsage, M as persistRolloutRateLimits, N as readLatestLoggedRateLimits, O as writeSessionBinding, P as readCachedConfiguredExternalUsage, R as refreshAccountUsage, V as HUD_VERSION, X as resolveProcessSession, Y as resolveProcessEndpoint, Z as resolveSessionEndpoint, a as resizeCmuxPane, c as renderHud, d as sliceAnsi, f as loadConfig, i as readCmuxPaneGeometry, k as findActiveSession, l as truncateAnsi, n as desiredPaneHeight, o as resizeHudPane, p as reloadConfig, r as hudRenderHeight, s as settleCmuxPaneHeight, t as buildHudState, u as visibleWidth } from "./state-Bad3B-C4.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -15,7 +15,8 @@ function copyText(value) {
 			"pipe",
 			"ignore",
 			"ignore"
-		]
+		],
+		timeout: 1e3
 	}).status === 0) return true;
 	return false;
 }
@@ -157,14 +158,23 @@ function createImagePreview(image, width, height, language = "en") {
 	];
 }
 function openImage(image) {
-	if (process.platform === "darwin") spawnSync("open", [image.path], { stdio: "ignore" });
+	if (process.platform === "darwin") spawnSync("open", [image.path], {
+		stdio: "ignore",
+		timeout: 2e3
+	});
 	else if (process.platform === "win32") spawnSync("cmd", [
 		"/c",
 		"start",
 		"",
 		image.path
-	], { stdio: "ignore" });
-	else spawnSync("xdg-open", [image.path], { stdio: "ignore" });
+	], {
+		stdio: "ignore",
+		timeout: 2e3
+	});
+	else spawnSync("xdg-open", [image.path], {
+		stdio: "ignore",
+		timeout: 2e3
+	});
 }
 function copyImagePath(image) {
 	return copyText(image.path);
@@ -555,7 +565,8 @@ async function runRenderCli(args = process.argv.slice(2)) {
 			latestSessionId = state.session?.id ?? null;
 			navigator.copyStatus = "idle";
 		}
-		const width = process.stdout.columns || Number(process.env.COLUMNS) || loaded.config.maxWidth || 120;
+		const terminalWidth = process.stdout.columns || Number(process.env.COLUMNS) || 120;
+		const width = loaded.config.maxWidth ? loaded.config.forceMaxWidth ? loaded.config.maxWidth : Math.min(terminalWidth, loaded.config.maxWidth) : terminalWidth;
 		const constrainToViewport = options.once || Boolean(options.cmuxPaneId && (cmuxManualHeight || cmuxResizePending));
 		const height = hudRenderHeight(options.maxHeight, process.stdout.rows, constrainToViewport);
 		const lines = imageViewer.active ? renderImageViewer(latestImages, imageViewer, {
@@ -603,6 +614,7 @@ async function runRenderCli(args = process.argv.slice(2)) {
 	};
 	let renderPromise = null;
 	let renderQueued = false;
+	let renderErrorReported = false;
 	render = () => {
 		if (renderPromise) {
 			renderQueued = true;
@@ -611,7 +623,14 @@ async function runRenderCli(args = process.argv.slice(2)) {
 		const run = async () => {
 			do {
 				renderQueued = false;
-				await renderFrame();
+				try {
+					await renderFrame();
+				} catch (error) {
+					if (!renderErrorReported) {
+						renderErrorReported = true;
+						process.stderr.write(`Codex HUD render error: ${error instanceof Error ? error.message : String(error)}\n`);
+					}
+				}
 			} while (renderQueued);
 		};
 		renderPromise = run().finally(() => {
@@ -659,10 +678,16 @@ async function runRenderCli(args = process.argv.slice(2)) {
 	const focusCodexPane = () => {
 		if (options.cmuxPaneId) {
 			const workspace = process.env.CMUX_WORKSPACE_ID;
-			spawnSync("cmux", ["last-pane", ...workspace ? ["--workspace", workspace] : []], { stdio: "ignore" });
+			spawnSync("cmux", ["last-pane", ...workspace ? ["--workspace", workspace] : []], {
+				stdio: "ignore",
+				timeout: 1e3
+			});
 			return;
 		}
-		if (paneId) spawnSync("tmux", ["select-pane", "-U"], { stdio: "ignore" });
+		if (paneId) spawnSync("tmux", ["select-pane", "-U"], {
+			stdio: "ignore",
+			timeout: 1e3
+		});
 	};
 	const closeNavigator = () => {
 		navigator.active = false;

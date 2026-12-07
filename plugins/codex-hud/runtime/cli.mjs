@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { $ as getConfigPath, A as RolloutParser, B as evaluateUsageTrust, C as readSessionBinding, D as waitForRootSessionById, E as waitForNewRootSession, F as readConfiguredExternalUsage, G as hasTrustedOpenAiAuth, H as findExecutable, I as resolveUsageData, J as isOfficialOpenAIEndpoint, K as findCodexLogDatabase, M as persistRolloutRateLimits, N as readLatestLoggedRateLimits, O as writeSessionBinding, Q as getCodexHome, R as refreshAccountUsage, S as findRootSessionById, T as snapshotRootSessions, U as shellCommand, V as HUD_VERSION, W as shellQuote, Z as resolveSessionEndpoint, _ as DEFAULT_GENERAL_EXTERNAL_USAGE_QUERY, b as createSessionBindingPath, c as renderHud, et as getHudStateDirectory, f as loadConfig, g as DEFAULT_CONFIG, h as rawConfigVersion, j as inspectLoggedRateLimitTargets, k as findActiveSession, m as applyConfigMigrations, q as inspectCodexLogSchema, t as buildHudState, tt as getLegacyStateDirectory, v as LATE_DISCOVERY_GRACE_MS, w as sessionClaimGuard, x as findLateRootSession, y as acquireSessionDiscoveryLock, z as selectAccountUsage } from "./state-ClljRf2-.mjs";
+import { $ as getConfigPath, A as RolloutParser, B as evaluateUsageTrust, C as readSessionBinding, D as waitForRootSessionById, E as waitForNewRootSession, F as readConfiguredExternalUsage, G as hasTrustedOpenAiAuth, H as findExecutable, I as resolveUsageData, J as isOfficialOpenAIEndpoint, K as findCodexLogDatabase, M as persistRolloutRateLimits, N as readLatestLoggedRateLimits, O as writeSessionBinding, Q as getCodexHome, R as refreshAccountUsage, S as findRootSessionById, T as snapshotRootSessions, U as shellCommand, V as HUD_VERSION, W as shellQuote, Z as resolveSessionEndpoint, _ as DEFAULT_GENERAL_EXTERNAL_USAGE_QUERY, b as createSessionBindingPath, c as renderHud, et as getHudStateDirectory, f as loadConfig, g as DEFAULT_CONFIG, h as rawConfigVersion, j as inspectLoggedRateLimitTargets, k as findActiveSession, m as applyConfigMigrations, q as inspectCodexLogSchema, t as buildHudState, tt as getLegacyStateDirectory, v as LATE_DISCOVERY_GRACE_MS, w as sessionClaimGuard, x as findLateRootSession, y as acquireSessionDiscoveryLock, z as selectAccountUsage } from "./state-Bad3B-C4.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import process$1, { stdin, stdout } from "node:process";
@@ -34,7 +34,7 @@ function runBind(args, env = process$1.env) {
 	}
 	if (!bindingPath || !fs.existsSync(bindingPath)) throw new Error("bind requires an existing --session-binding file.");
 	if (!sessionId) throw new Error("bind requires --session-id or CODEX_THREAD_ID.");
-	const session = findRootSessionById(cwd, sessionId, env.CODEX_HOME);
+	const session = findRootSessionById(cwd, sessionId, getCodexHome(env));
 	if (!session) throw new Error("The requested root session was not found in this project.");
 	const binding = readSessionBinding(bindingPath);
 	if (!binding.codexPid || binding.codexPid <= 0) throw new Error("The binding has no valid Codex process; refusing to replace it.");
@@ -2958,7 +2958,7 @@ async function launchCodex(options) {
 async function runCodexChild(args, sessionName, waitForClient = false, cwd = process$1.cwd(), bindingPath = null, env = process$1.env) {
 	const codex = findExecutable("codex", env);
 	if (!codex) return 127;
-	if (waitForClient && sessionName && process$1.env.TMUX) waitForTmuxClient(sessionName);
+	if (waitForClient && sessionName && env.TMUX) waitForTmuxClient(sessionName);
 	const codexHome = getCodexHome(env);
 	const requestedSessionId = explicitResumeSessionId(args);
 	const requestedSession = bindingPath && requestedSessionId ? findRootSessionById(cwd, requestedSessionId, codexHome) : null;

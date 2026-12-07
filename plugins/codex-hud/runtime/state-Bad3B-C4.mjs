@@ -906,6 +906,14 @@ function writeStoredEndpoint(sessionId, endpoint, env, now) {
 * schema so a Codex upgrade that bumps the suffix keeps working.
 */
 function findCodexLogDatabase(codexHome = getCodexHome()) {
+	return findVersionedDatabase(codexHome, LOG_DATABASE_PATTERN);
+}
+const STATE_DATABASE_PATTERN = /^state(?:_(\d+))?\.sqlite$/;
+/** Codex bumps the numeric state-database suffix across releases, like logs. */
+function findCodexStateDatabase(codexHome = getCodexHome()) {
+	return findVersionedDatabase(codexHome, STATE_DATABASE_PATTERN);
+}
+function findVersionedDatabase(codexHome, pattern) {
 	let best = null;
 	let entries;
 	try {
@@ -914,7 +922,7 @@ function findCodexLogDatabase(codexHome = getCodexHome()) {
 		return null;
 	}
 	for (const entry of entries) {
-		const match = LOG_DATABASE_PATTERN.exec(entry.name);
+		const match = pattern.exec(entry.name);
 		if (!match || !entry.isFile()) continue;
 		const version = Number(match[1] ?? 0);
 		if (!best || version > best.version) best = {
@@ -940,7 +948,7 @@ function query(database, sql, timeout = QUERY_TIMEOUT_MS$1) {
 		],
 		timeout
 	});
-	return typeof result.stdout === "string" ? result.stdout.split("\n") : [];
+	return !result.error && typeof result.stdout === "string" ? result.stdout.split("\n") : [];
 }
 function inspectCodexLogSchema(codexHome = getCodexHome()) {
 	const database = findCodexLogDatabase(codexHome);
@@ -1074,7 +1082,9 @@ function resolveProcessSession(codexPid, cwd, since, env = process.env, now = Da
 	].join("\n"), PROCESS_SESSION_QUERY_TIMEOUT_MS).filter((id) => SESSION_ID_PATTERN.test(id.trim()));
 	if (ids.length === 0) return remember(null);
 	const candidates = ids.map((id) => `'${shellSql(id.trim())}'`).join(",");
-	const rows = query(path.join(getCodexHome(env), "state_5.sqlite"), [
+	const stateDatabase = findCodexStateDatabase(getCodexHome(env));
+	if (!stateDatabase) return remember(null);
+	const rows = query(stateDatabase, [
 		"SELECT id || '|' || rollout_path",
 		"  FROM threads",
 		` WHERE id IN (${candidates})`,
@@ -1392,8 +1402,8 @@ function collectSessionTitle(session, env = process.env) {
 	const cacheKey = `${getCodexHome(env)}:${session.id}`;
 	const cached = titleCache.get(cacheKey);
 	if (cached && Date.now() - cached.at < METADATA_CACHE_MS) return cached.title;
-	const database = path.join(getCodexHome(env), "state_5.sqlite");
-	if (!fs.existsSync(database)) {
+	const database = findCodexStateDatabase(getCodexHome(env));
+	if (!database) {
 		setTimedCache(titleCache, cacheKey, {
 			at: Date.now(),
 			title: null
@@ -1401,9 +1411,10 @@ function collectSessionTitle(session, env = process.env) {
 		return null;
 	}
 	const result = spawnSync("sqlite3", [
-		database,
+		"-readonly",
 		"-noheader",
 		"-batch",
+		database,
 		`SELECT CASE WHEN title <> first_user_message THEN title ELSE '' END FROM threads WHERE id='${session.id.replaceAll("'", "''")}' LIMIT 1;`
 	], {
 		encoding: "utf8",
@@ -1479,7 +1490,7 @@ function shellCommand(command, args) {
 
 //#endregion
 //#region package.json
-var version = "0.10.11";
+var version = "0.10.12";
 
 //#endregion
 //#region src/version.ts
@@ -2314,6 +2325,7 @@ const MAX_EVENT_AGE_SECONDS = 11520 * 60;
 const RESETLESS_FRESHNESS_MS = 360 * 60 * 1e3;
 const MAX_ROW_LOOKBACK = 2e5;
 const MAX_EVENT_CANDIDATES = 1e3;
+const MAX_QUERY_OUTPUT_BYTES = 64 * 1024 * 1024;
 const SNAPSHOT_FILE_NAME = "account-usage.json";
 const MAX_STORED_BODY_LENGTH = 16384;
 const CACHE_MAX_AGE_MS$1 = 30 * 6e4;
@@ -2566,9 +2578,10 @@ function readLatestLoggedRateLimits(env = process.env, now = Date.now(), expecte
 			"pipe",
 			"ignore"
 		],
-		timeout: QUERY_TIMEOUT_MS
+		timeout: QUERY_TIMEOUT_MS,
+		maxBuffer: MAX_QUERY_OUTPUT_BYTES
 	});
-	if (typeof result.stdout !== "string") return remember(previous);
+	if (result.error || result.status !== 0 || typeof result.stdout !== "string") return remember(previous);
 	const origins = /* @__PURE__ */ new Map();
 	for (const line of result.stdout.split("\n")) {
 		const [timestampValue, processValue, bodyValue] = line.split("|");
@@ -2620,9 +2633,10 @@ function inspectLoggedRateLimitTargets(env = process.env, now = Date.now()) {
 			"pipe",
 			"ignore"
 		],
-		timeout: QUERY_TIMEOUT_MS
+		timeout: QUERY_TIMEOUT_MS,
+		maxBuffer: MAX_QUERY_OUTPUT_BYTES
 	});
-	if (typeof result.stdout !== "string") return [];
+	if (result.error || result.status !== 0 || typeof result.stdout !== "string") return [];
 	const counts = /* @__PURE__ */ new Map();
 	for (const line of result.stdout.split("\n")) {
 		const [targetValue, bodyValue] = line.split("|");
@@ -2668,44 +2682,82 @@ function calculateContextUsage(usage, contextWindow) {
 
 //#endregion
 //#region src/codex/jsonl-tail.ts
+const READ_CHUNK_BYTES = 1024 * 1024;
 var JsonlTail = class {
 	offset = 0;
-	remainder = "";
+	remainder = [];
 	inode = null;
 	reset() {
 		this.offset = 0;
-		this.remainder = "";
+		this.remainder = [];
 		this.inode = null;
 	}
-	read(filePath) {
+	/**
+	* Read appended lines incrementally and hand each complete line to onLine.
+	* Reading in bounded chunks keeps a large first read from allocating the
+	* whole rollout in one buffer; the pending bytes stay a Buffer so a UTF-8
+	* character split across reads is decoded only after its final byte arrives.
+	*/
+	readEach(filePath, onLine, onReset) {
 		const stat = fs.statSync(filePath);
 		const replaced = this.inode !== null && stat.ino !== this.inode;
 		const truncated = stat.size < this.offset;
 		const reset = replaced || truncated;
 		if (reset) {
 			this.offset = 0;
-			this.remainder = "";
+			this.remainder = [];
+			onReset?.();
 		}
 		this.inode = stat.ino;
-		if (stat.size === this.offset) return {
-			lines: [],
-			reset
+		if (stat.size === this.offset) return { reset };
+		const emitLine = (line) => {
+			const length = line.length > 0 && line[line.length - 1] === 13 ? line.length - 1 : line.length;
+			if (length > 0) onLine(line.subarray(0, length).toString("utf8"));
 		};
-		const length = stat.size - this.offset;
 		const descriptor = fs.openSync(filePath, "r");
 		try {
-			const buffer = Buffer.allocUnsafe(length);
-			fs.readSync(descriptor, buffer, 0, length, this.offset);
-			this.offset = stat.size;
-			const parts = (this.remainder + buffer.toString("utf8")).split(/\r?\n/);
-			this.remainder = parts.pop() ?? "";
-			return {
-				lines: parts.filter(Boolean),
-				reset
-			};
+			let position = this.offset;
+			let pending = this.remainder;
+			while (position < stat.size) {
+				const length = Math.min(READ_CHUNK_BYTES, stat.size - position);
+				const buffer = Buffer.allocUnsafe(length);
+				const bytesRead = fs.readSync(descriptor, buffer, 0, length, position);
+				if (bytesRead <= 0) break;
+				position += bytesRead;
+				const chunk = buffer.subarray(0, bytesRead);
+				let start = 0;
+				while (start < chunk.length) {
+					const newline = chunk.indexOf(10, start);
+					if (newline < 0) {
+						pending.push(chunk.subarray(start));
+						break;
+					}
+					if (pending.length > 0) {
+						pending.push(chunk.subarray(start, newline));
+						const line = Buffer.concat(pending);
+						pending = [];
+						emitLine(line);
+					} else emitLine(chunk.subarray(start, newline));
+					start = newline + 1;
+				}
+			}
+			this.offset = position;
+			this.remainder = pending;
+			return { reset };
 		} finally {
 			fs.closeSync(descriptor);
 		}
+	}
+	/**
+	* Compatibility wrapper for callers that need all lines at once.
+	* Production consumers should prefer readEach() to avoid holding the file.
+	*/
+	read(filePath) {
+		const lines = [];
+		return {
+			lines,
+			reset: this.readEach(filePath, (line) => lines.push(line)).reset
+		};
 	}
 };
 
@@ -2912,12 +2964,15 @@ var RolloutParser = class {
 		this.filePath = filePath;
 		this.reset();
 	}
-	reset() {
-		this.tail.reset();
+	resetParsedState() {
 		this.state = initialState();
 		this.runningTools.clear();
 		this.images.clear();
 		this.latestTokenUsage = null;
+	}
+	reset() {
+		this.tail.reset();
+		this.resetParsedState();
 	}
 	getState() {
 		this.state.images = Array.from(this.images.values()).filter((image) => imageIsAvailable(image.path));
@@ -2925,14 +2980,12 @@ var RolloutParser = class {
 	}
 	parse() {
 		if (!this.filePath) return this.getState();
-		const result = this.tail.read(this.filePath);
-		if (result.reset) {
-			this.state = initialState();
-			this.runningTools.clear();
-			this.images.clear();
-			this.latestTokenUsage = null;
+		try {
+			this.tail.readEach(this.filePath, (line) => this.parseLine(line), () => this.resetParsedState());
+		} catch (error) {
+			const code = error.code;
+			if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
 		}
-		for (const line of result.lines) this.parseLine(line);
 		return this.getState();
 	}
 	parseLine(line) {
@@ -3122,11 +3175,6 @@ function normalizedPath$1(value) {
 	const resolved = realPath(value);
 	return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
-function isWithinProject(candidateCwd, targetCwd) {
-	const candidate = normalizedPath$1(candidateCwd);
-	const target = normalizedPath$1(targetCwd);
-	return candidate === target || candidate.startsWith(`${target}${path.sep}`);
-}
 function readFirstLine(filePath) {
 	const descriptor = fs.openSync(filePath, "r");
 	try {
@@ -3180,21 +3228,46 @@ function threadSpawnMetadata(source) {
 	const direct = sourceRecord.thread_spawn;
 	return direct && typeof direct === "object" && !Array.isArray(direct) ? direct : null;
 }
+const candidateCache = /* @__PURE__ */ new Map();
+const MAX_CANDIDATE_CACHE_ENTRIES = 2048;
 function readSessionCandidate(filePath) {
 	try {
+		const stat = fs.statSync(filePath);
+		const cached = candidateCache.get(filePath);
+		if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.candidate;
 		const line = readFirstLine(filePath);
-		if (!line) return null;
+		if (!line) {
+			candidateCache.set(filePath, {
+				mtimeMs: stat.mtimeMs,
+				size: stat.size,
+				candidate: null
+			});
+			return null;
+		}
 		const entry = JSON.parse(line);
-		if (entry.type !== "session_meta" || !entry.payload) return null;
+		if (entry.type !== "session_meta" || !entry.payload) {
+			candidateCache.set(filePath, {
+				mtimeMs: stat.mtimeMs,
+				size: stat.size,
+				candidate: null
+			});
+			return null;
+		}
 		const payload = entry.payload;
 		const sessionId = payload.session_id ?? payload.id;
 		const cwd = payload.cwd;
-		if (typeof sessionId !== "string" || typeof cwd !== "string") return null;
-		const stat = fs.statSync(filePath);
+		if (typeof sessionId !== "string" || typeof cwd !== "string") {
+			candidateCache.set(filePath, {
+				mtimeMs: stat.mtimeMs,
+				size: stat.size,
+				candidate: null
+			});
+			return null;
+		}
 		const startTime = new Date(typeof payload.timestamp === "string" ? payload.timestamp : entry.timestamp ?? stat.mtimeMs);
 		const source = payload.thread_source ?? payload.source;
 		const threadSpawn = threadSpawnMetadata(source);
-		return {
+		const candidate = {
 			path: filePath,
 			sessionId,
 			cwd,
@@ -3206,7 +3279,15 @@ function readSessionCandidate(filePath) {
 			agentNickname: typeof threadSpawn?.agent_nickname === "string" ? threadSpawn.agent_nickname : void 0,
 			agentRole: typeof threadSpawn?.agent_role === "string" ? threadSpawn.agent_role : void 0
 		};
+		candidateCache.set(filePath, {
+			mtimeMs: stat.mtimeMs,
+			size: stat.size,
+			candidate
+		});
+		if (candidateCache.size > MAX_CANDIDATE_CACHE_ENTRIES) candidateCache.delete(candidateCache.keys().next().value);
+		return candidate;
 	} catch {
+		candidateCache.delete(filePath);
 		return null;
 	}
 }
@@ -3223,7 +3304,8 @@ function findActiveSession(options) {
 	const maxAgeMs = options.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
 	const launchedAfterMs = options.launchedAfter?.getTime() ?? 0;
 	const allowModifiedBeforeLaunch = options.allowModifiedBeforeLaunch ?? true;
-	return listSessionCandidates(options.codexHome).filter((candidate) => !isSubagentSource(candidate.source)).filter((candidate) => isWithinProject(candidate.cwd, options.cwd)).filter((candidate) => candidate.mtimeMs >= now.getTime() - maxAgeMs).filter((candidate) => candidate.startTime.getTime() >= launchedAfterMs || allowModifiedBeforeLaunch && candidate.mtimeMs >= launchedAfterMs).sort((left, right) => right.mtimeMs - left.mtimeMs)[0] ?? null;
+	const projectCwd = normalizedPath$1(options.cwd);
+	return listSessionCandidates(options.codexHome).filter((candidate) => !isSubagentSource(candidate.source)).filter((candidate) => normalizedPath$1(candidate.cwd) === projectCwd).filter((candidate) => candidate.mtimeMs >= now.getTime() - maxAgeMs).filter((candidate) => candidate.startTime.getTime() >= launchedAfterMs || allowModifiedBeforeLaunch && candidate.mtimeMs >= launchedAfterMs).sort((left, right) => right.mtimeMs - left.mtimeMs)[0] ?? null;
 }
 
 //#endregion
@@ -5746,16 +5828,28 @@ function isCompletedGoal(status) {
 }
 function renderToolsLine(ctx) {
 	if (!ctx.config.display.showTools || ctx.state.tools.length === 0) return null;
-	const running = ctx.state.tools.filter((tool) => tool.status === "running").slice(-2);
-	const completed = ctx.state.tools.filter((tool) => tool.status !== "running");
-	const parts = running.map((tool) => {
+	const parts = ctx.state.tools.filter((tool) => tool.status === "running").slice(-2).map((tool) => {
 		const target = ctx.config.display.showToolTargets && tool.target ? `: ${safeText(tool.target)}` : "";
 		return `${color("◐", "yellow", ctx.options.color)} ${color(safeText(toolName(ctx, tool.name)), "cyan", ctx.options.color)}${target}`;
 	});
-	const counts = /* @__PURE__ */ new Map();
-	for (const tool of completed) counts.set(tool.name, (counts.get(tool.name) ?? 0) + 1);
-	const visible = Array.from(counts.entries()).sort((left, right) => right[1] - left[1]).slice(0, ctx.config.display.toolsMaxVisible || void 0);
-	for (const [name, count] of visible) parts.push(`${color("✓", "green", ctx.options.color)} ${safeText(toolName(ctx, name))} ×${count}`);
+	const outcomes = /* @__PURE__ */ new Map();
+	for (const tool of ctx.state.tools) {
+		if (tool.status === "running") continue;
+		const outcome = outcomes.get(tool.name) ?? {
+			completed: 0,
+			failed: 0
+		};
+		if (tool.status === "error") outcome.failed += 1;
+		else outcome.completed += 1;
+		outcomes.set(tool.name, outcome);
+	}
+	const maxVisible = ctx.config.display.toolsMaxVisible;
+	const visible = Array.from(outcomes.entries()).sort((left, right) => right[1].completed + right[1].failed - (left[1].completed + left[1].failed)).slice(0, maxVisible);
+	for (const [name, outcome] of visible) {
+		const label = safeText(toolName(ctx, name));
+		if (outcome.completed > 0) parts.push(`${color("✓", "green", ctx.options.color)} ${label} ×${outcome.completed}`);
+		if (outcome.failed > 0) parts.push(`${color("✗", "red", ctx.options.color)} ${label} ×${outcome.failed}`);
+	}
 	return parts.length > 0 ? `${icon("tools")} ${message(ctx.config.language, "tools")}: ${parts.join(" │ ")}` : null;
 }
 function renderImagesLine(ctx) {
@@ -5846,10 +5940,10 @@ function renderEnvironmentLine(ctx) {
 		if (project.mcpCount > 0) parts.push(`${project.mcpCount} MCPs`);
 	}
 	const session = ctx.state.session;
-	if (ctx.config.display.showApprovalPolicy && session?.approvalPolicy) parts.push(`${message(ctx.config.language, "approval")}: ${session.approvalPolicy}`);
-	if (ctx.config.display.showPermissionProfile && session?.permissionProfile) parts.push(`${message(ctx.config.language, "permissions")}: ${session.permissionProfile}`);
-	if (ctx.config.display.showSandboxMode && session?.sandboxMode) parts.push(`${message(ctx.config.language, "sandbox")}: ${session.sandboxMode}`);
-	if (ctx.config.display.showCollaborationMode && session?.collaborationMode) parts.push(`${message(ctx.config.language, "mode")}: ${session.collaborationMode}`);
+	if (ctx.config.display.showApprovalPolicy && session?.approvalPolicy) parts.push(`${message(ctx.config.language, "approval")}: ${safeText(session.approvalPolicy)}`);
+	if (ctx.config.display.showPermissionProfile && session?.permissionProfile) parts.push(`${message(ctx.config.language, "permissions")}: ${safeText(session.permissionProfile)}`);
+	if (ctx.config.display.showSandboxMode && session?.sandboxMode) parts.push(`${message(ctx.config.language, "sandbox")}: ${safeText(session.sandboxMode)}`);
+	if (ctx.config.display.showCollaborationMode && session?.collaborationMode) parts.push(`${message(ctx.config.language, "mode")}: ${safeText(session.collaborationMode)}`);
 	return parts.length > 0 ? parts.join(" │ ") : null;
 }
 function renderMemoryLine(ctx) {
@@ -5863,7 +5957,7 @@ function renderMemoryLine(ctx) {
 function addedDirectories(ctx, prefix) {
 	const projectRoot = ctx.state.project.projectRoot.replace(/[\\/]+$/, "");
 	const roots = ctx.state.project.workspaceRoots.filter((root) => root.replace(/[\\/]+$/, "") !== projectRoot).slice(0, 5).map((root) => {
-		const name = projectPath(root, 1);
+		const name = safeText(projectPath(root, 1));
 		const shortened = name.length > 24 ? `${name.slice(0, 23)}…` : name;
 		return prefix ? `+${shortened}` : shortened;
 	});
@@ -5954,7 +6048,7 @@ function renderProjectLine(ctx) {
 	const model = modelName(ctx);
 	let project = null;
 	if (ctx.config.display.showProject) {
-		project = color(projectPath(ctx.state.project.projectRoot, ctx.config.pathLevels), ctx.config.colors.project, ctx.options.color);
+		project = color(safeText(projectPath(ctx.state.project.projectRoot, ctx.config.pathLevels)), ctx.config.colors.project, ctx.options.color);
 		if (ctx.config.display.showAddedDirs && ctx.config.display.addedDirsLayout === "inline") {
 			const added = addedDirectories(ctx, true);
 			if (added.length > 0) project = `${project} ${added.join(" ")}`;
@@ -6037,7 +6131,7 @@ function renderSessionLine(ctx) {
 		parts.push(`${message(ctx.config.language, "tokens")}: ${formatTokens(usage.totalTokens)} (${input}${groupSeparator}${message(ctx.config.language, "output")} ${formatTokens(usage.outputTokens)})`);
 	}
 	if (ctx.config.display.showCompactions && ctx.state.compactCount > 0) parts.push(`${message(ctx.config.language, "compactions")}: ${ctx.state.compactCount}`);
-	if (ctx.config.display.showCodexVersion && session?.cliVersion) parts.push(`Codex ${session.cliVersion}`);
+	if (ctx.config.display.showCodexVersion && session?.cliVersion) parts.push(`Codex ${safeText(session.cliVersion)}`);
 	if (ctx.config.display.showSessionId && session?.id) parts.push(`${message(ctx.config.language, "session")}: ${session.id.slice(0, 8)}`);
 	if (ctx.config.display.showLastResponseAt && session?.lastResponseAt) parts.push(`${message(ctx.config.language, "lastResponse")}: ${formatDuration(ctx.now.getTime() - session.lastResponseAt.getTime())}`);
 	return parts.length > 0 ? parts.join(" │ ") : null;
@@ -6077,7 +6171,7 @@ function renderWindow(ctx, window) {
 function renderUsageLine(ctx) {
 	if (!ctx.config.display.showUsage || !ctx.state.usage) return null;
 	const usage = ctx.state.usage;
-	if (Math.max(usage.primary?.percent ?? 0, usage.secondary?.percent ?? 0, usage.individual?.percent ?? 0) < ctx.config.display.usageThreshold) return usage.balanceLabel ? color(`${message(ctx.config.language, "usage")} ${usage.balanceLabel}`, ctx.config.colors.usage, ctx.options.color) : null;
+	if (Math.max(usage.primary?.percent ?? 0, usage.secondary?.percent ?? 0, usage.individual?.percent ?? 0) < ctx.config.display.usageThreshold) return usage.balanceLabel ? color(`${message(ctx.config.language, "usage")} ${safeText(usage.balanceLabel)}`, ctx.config.colors.usage, ctx.options.color) : null;
 	const secondary = usage.secondary && (ctx.config.lineLayout === "expanded" || !usage.primary || (usage.secondary.percent ?? 0) >= ctx.config.display.sevenDayThreshold) ? usage.secondary : null;
 	const renderedWindows = [
 		usage.primary,
@@ -6085,7 +6179,7 @@ function renderUsageLine(ctx) {
 		usage.individual
 	].flatMap((window) => window ? [renderWindow(ctx, window)] : []).filter((value) => Boolean(value));
 	const parts = [...renderedWindows];
-	if (usage.balanceLabel) parts.push(usage.balanceLabel);
+	if (usage.balanceLabel) parts.push(safeText(usage.balanceLabel));
 	if (parts.length === 0) return null;
 	const maxPercent = Math.max(usage.primary?.percent ?? 0, usage.secondary?.percent ?? 0, usage.individual?.percent ?? 0);
 	const selectedColor = maxPercent >= 100 ? ctx.config.colors.critical : maxPercent >= 80 ? ctx.config.colors.usageWarning : ctx.config.colors.usage;
@@ -6346,8 +6440,8 @@ function settleCmuxPaneHeight(currentRows, managedHeight, selfFraction, geometry
 const cache$2 = /* @__PURE__ */ new Map();
 /** Read the selected settings for this exact thread, independently of its running turn. */
 function readSelectedModel(session, env = process.env, now = Date.now()) {
-	const database = path.join(getCodexHome(env), "state_5.sqlite");
-	if (!/^[\w-]{1,128}$/.test(session.id) || !fs.existsSync(database)) return null;
+	const database = findCodexStateDatabase(getCodexHome(env));
+	if (!/^[\w-]{1,128}$/.test(session.id) || !database) return null;
 	const key = `${database}:${session.id}`;
 	const cached = cache$2.get(key);
 	let value = cached?.value ?? null;
@@ -6437,44 +6531,43 @@ function readAgentRollout(candidate) {
 		startedAt: candidate.startTime,
 		lastTimestamp: candidate.startTime
 	};
+	const cache = cached;
 	try {
-		const { lines, reset } = cached.tail.read(candidate.path);
-		if (reset) {
-			cached.activeTurns.clear();
-			cached.hasStarted = false;
-			cached.model = void 0;
-			cached.startedAt = candidate.startTime;
-			cached.lastTimestamp = candidate.startTime;
-		}
-		for (const line of lines) {
+		cache.tail.readEach(candidate.path, (line) => {
 			let entry;
 			try {
 				entry = JSON.parse(line);
 			} catch {
-				continue;
+				return;
 			}
-			cached.lastTimestamp = safeDate(entry.timestamp, cached.lastTimestamp);
+			cache.lastTimestamp = safeDate(entry.timestamp, cache.lastTimestamp);
 			const payload = entry.payload;
-			if (!payload) continue;
+			if (!payload) return;
 			if (entry.type === "turn_context") {
 				const collaboration = payload.collaboration_mode;
 				const settings = collaboration && typeof collaboration === "object" && !Array.isArray(collaboration) ? collaboration.settings : null;
-				cached.model = typeof payload.model === "string" ? payload.model : settings && typeof settings === "object" && !Array.isArray(settings) && typeof settings.model === "string" ? settings.model : cached.model;
+				cache.model = typeof payload.model === "string" ? payload.model : settings && typeof settings === "object" && !Array.isArray(settings) && typeof settings.model === "string" ? settings.model : cache.model;
 			}
-			if (entry.type !== "event_msg") continue;
+			if (entry.type !== "event_msg") return;
 			if (payload.type === "task_started" && typeof payload.turn_id === "string") {
-				cached.hasStarted = true;
-				cached.activeTurns.add(payload.turn_id);
-				cached.startedAt = safeDate(payload.started_at, cached.lastTimestamp);
+				cache.hasStarted = true;
+				cache.activeTurns.add(payload.turn_id);
+				cache.startedAt = safeDate(payload.started_at, cache.lastTimestamp);
 			} else if (payload.type === "task_complete" && typeof payload.turn_id === "string") {
-				cached.hasStarted = true;
-				cached.activeTurns.delete(payload.turn_id);
+				cache.hasStarted = true;
+				cache.activeTurns.delete(payload.turn_id);
 			} else if (payload.type === "turn_aborted") {
-				cached.hasStarted = true;
-				if (typeof payload.turn_id === "string") cached.activeTurns.delete(payload.turn_id);
-				else cached.activeTurns.clear();
+				cache.hasStarted = true;
+				if (typeof payload.turn_id === "string") cache.activeTurns.delete(payload.turn_id);
+				else cache.activeTurns.clear();
 			}
-		}
+		}, () => {
+			cache.activeTurns.clear();
+			cache.hasStarted = false;
+			cache.model = void 0;
+			cache.startedAt = candidate.startTime;
+			cache.lastTimestamp = candidate.startTime;
+		});
 	} catch {
 		return null;
 	}
@@ -6935,4 +7028,4 @@ function buildHudState(cwd, rollout, sessionStart, config, now = /* @__PURE__ */
 
 //#endregion
 export { getConfigPath as $, RolloutParser as A, evaluateUsageTrust as B, readSessionBinding as C, waitForRootSessionById as D, waitForNewRootSession as E, readConfiguredExternalUsage as F, hasTrustedOpenAiAuth as G, findExecutable as H, resolveUsageData as I, isOfficialOpenAIEndpoint as J, findCodexLogDatabase as K, readCachedAccountUsage as L, persistRolloutRateLimits as M, readLatestLoggedRateLimits as N, writeSessionBinding as O, readCachedConfiguredExternalUsage as P, getCodexHome as Q, refreshAccountUsage as R, findRootSessionById as S, snapshotRootSessions as T, shellCommand as U, HUD_VERSION as V, shellQuote as W, resolveProcessSession as X, resolveProcessEndpoint as Y, resolveSessionEndpoint as Z, DEFAULT_GENERAL_EXTERNAL_USAGE_QUERY as _, resizeCmuxPane as a, createSessionBindingPath as b, renderHud as c, sliceAnsi as d, getHudStateDirectory as et, loadConfig as f, DEFAULT_CONFIG as g, rawConfigVersion as h, readCmuxPaneGeometry as i, inspectLoggedRateLimitTargets as j, findActiveSession as k, truncateAnsi as l, applyConfigMigrations as m, desiredPaneHeight as n, resizeHudPane as o, reloadConfig as p, inspectCodexLogSchema as q, hudRenderHeight as r, settleCmuxPaneHeight as s, buildHudState as t, getLegacyStateDirectory as tt, visibleWidth as u, LATE_DISCOVERY_GRACE_MS as v, sessionClaimGuard as w, findLateRootSession as x, acquireSessionDiscoveryLock as y, selectAccountUsage as z };
-//# sourceMappingURL=state-ClljRf2-.mjs.map
+//# sourceMappingURL=state-Bad3B-C4.mjs.map
