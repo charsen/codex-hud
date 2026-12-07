@@ -28,20 +28,36 @@ export function renderToolsLine(ctx: RenderContext): string | null {
     return null
   }
   const running = ctx.state.tools.filter(tool => tool.status === 'running').slice(-2)
-  const completed = ctx.state.tools.filter(tool => tool.status !== 'running')
   const parts = running.map((tool) => {
     const target = ctx.config.display.showToolTargets && tool.target ? `: ${safeText(tool.target)}` : ''
     return `${color('◐', 'yellow', ctx.options.color)} ${color(safeText(toolName(ctx, tool.name)), 'cyan', ctx.options.color)}${target}`
   })
-  const counts = new Map<string, number>()
-  for (const tool of completed) {
-    counts.set(tool.name, (counts.get(tool.name) ?? 0) + 1)
+  const outcomes = new Map<string, { completed: number, failed: number }>()
+  for (const tool of ctx.state.tools) {
+    if (tool.status === 'running') {
+      continue
+    }
+    const outcome = outcomes.get(tool.name) ?? { completed: 0, failed: 0 }
+    if (tool.status === 'error') {
+      outcome.failed += 1
+    }
+    else {
+      outcome.completed += 1
+    }
+    outcomes.set(tool.name, outcome)
   }
-  const visible = Array.from(counts.entries())
-    .sort((left, right) => right[1] - left[1])
-    .slice(0, ctx.config.display.toolsMaxVisible || undefined)
-  for (const [name, count] of visible) {
-    parts.push(`${color('✓', 'green', ctx.options.color)} ${safeText(toolName(ctx, name))} ×${count}`)
+  const maxVisible = ctx.config.display.toolsMaxVisible
+  const visible = Array.from(outcomes.entries())
+    .sort((left, right) => (right[1].completed + right[1].failed) - (left[1].completed + left[1].failed))
+    .slice(0, maxVisible)
+  for (const [name, outcome] of visible) {
+    const label = safeText(toolName(ctx, name))
+    if (outcome.completed > 0) {
+      parts.push(`${color('✓', 'green', ctx.options.color)} ${label} ×${outcome.completed}`)
+    }
+    if (outcome.failed > 0) {
+      parts.push(`${color('✗', 'red', ctx.options.color)} ${label} ×${outcome.failed}`)
+    }
   }
   return parts.length > 0 ? `${icon('tools')} ${message(ctx.config.language, 'tools')}: ${parts.join(' │ ')}` : null
 }

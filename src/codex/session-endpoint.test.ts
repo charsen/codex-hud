@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   clearEndpointCaches,
   findCodexLogDatabase,
+  findCodexStateDatabase,
   inspectCodexLogSchema,
   isOfficialOpenAIEndpoint,
   resolveProcessEndpoint,
@@ -303,6 +304,16 @@ describe('session endpoint resolution', () => {
       endpointCompatible: true,
       rateLimitCompatible: true,
     })
+  })
+
+  it('prefers the newest state schema and skips non-files', () => {
+    const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-state-'))
+    directories.push(codexHome)
+    fs.writeFileSync(path.join(codexHome, 'state_4.sqlite'), '')
+    fs.writeFileSync(path.join(codexHome, 'state_9.sqlite'), '')
+    fs.writeFileSync(path.join(codexHome, 'state.sqlite'), '')
+    fs.mkdirSync(path.join(codexHome, 'state_10.sqlite'))
+    expect(findCodexStateDatabase(codexHome)).toBe(path.join(codexHome, 'state_9.sqlite'))
   })
 
   it('resolves a Codex process that has not created a session yet', () => {

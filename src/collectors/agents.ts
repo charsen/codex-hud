@@ -106,61 +106,60 @@ function readAgentRollout(candidate: SessionCandidate): ParsedAgentRollout | nul
       lastTimestamp: candidate.startTime,
     }
   }
+  const cache = cached
   try {
-    const { lines, reset } = cached.tail.read(candidate.path)
-    if (reset) {
-      cached.activeTurns.clear()
-      cached.hasStarted = false
-      cached.model = undefined
-      cached.startedAt = candidate.startTime
-      cached.lastTimestamp = candidate.startTime
-    }
-    for (const line of lines) {
+    cache.tail.readEach(candidate.path, (line) => {
       let entry: { timestamp?: string, type?: string, payload?: Record<string, unknown> }
       try {
         entry = JSON.parse(line) as typeof entry
       }
       catch {
-        continue
+        return
       }
-      cached.lastTimestamp = safeDate(entry.timestamp, cached.lastTimestamp)
+      cache.lastTimestamp = safeDate(entry.timestamp, cache.lastTimestamp)
       const payload = entry.payload
       if (!payload) {
-        continue
+        return
       }
       if (entry.type === 'turn_context') {
         const collaboration = payload.collaboration_mode
         const settings = collaboration && typeof collaboration === 'object' && !Array.isArray(collaboration)
           ? (collaboration as Record<string, unknown>).settings
           : null
-        cached.model = typeof payload.model === 'string'
+        cache.model = typeof payload.model === 'string'
           ? payload.model
           : settings && typeof settings === 'object' && !Array.isArray(settings) && typeof (settings as Record<string, unknown>).model === 'string'
             ? (settings as Record<string, unknown>).model as string
-            : cached.model
+            : cache.model
       }
       if (entry.type !== 'event_msg') {
-        continue
+        return
       }
       if (payload.type === 'task_started' && typeof payload.turn_id === 'string') {
-        cached.hasStarted = true
-        cached.activeTurns.add(payload.turn_id)
-        cached.startedAt = safeDate(payload.started_at, cached.lastTimestamp)
+        cache.hasStarted = true
+        cache.activeTurns.add(payload.turn_id)
+        cache.startedAt = safeDate(payload.started_at, cache.lastTimestamp)
       }
       else if (payload.type === 'task_complete' && typeof payload.turn_id === 'string') {
-        cached.hasStarted = true
-        cached.activeTurns.delete(payload.turn_id)
+        cache.hasStarted = true
+        cache.activeTurns.delete(payload.turn_id)
       }
       else if (payload.type === 'turn_aborted') {
-        cached.hasStarted = true
+        cache.hasStarted = true
         if (typeof payload.turn_id === 'string') {
-          cached.activeTurns.delete(payload.turn_id)
+          cache.activeTurns.delete(payload.turn_id)
         }
         else {
-          cached.activeTurns.clear()
+          cache.activeTurns.clear()
         }
       }
-    }
+    }, () => {
+      cache.activeTurns.clear()
+      cache.hasStarted = false
+      cache.model = undefined
+      cache.startedAt = candidate.startTime
+      cache.lastTimestamp = candidate.startTime
+    })
   }
   catch {
     return null

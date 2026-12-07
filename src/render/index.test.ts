@@ -225,6 +225,47 @@ describe('hud renderer', () => {
     expect(visibleWidth(lines.at(-1)!)).toBe(179)
   })
 
+  it('honors toolsMaxVisible zero by hiding completed tools', () => {
+    const value = state()
+    value.tools = [{
+      id: 'completed-tool',
+      name: 'exec_command',
+      target: 'pnpm test',
+      status: 'completed',
+      startTime: new Date('2026-07-16T08:59:55Z'),
+      endTime: new Date('2026-07-16T08:59:56Z'),
+    }]
+    const config = createPreset('full')
+    config.display.toolsMaxVisible = 0
+    const lines = renderHud({
+      config,
+      state: value,
+      options: { width: 180, height: 20, color: false },
+      now,
+    })
+    expect(lines.join('\n')).not.toContain('Tools:')
+  })
+
+  it('renders failed tools as errors instead of successful completions', () => {
+    const value = state()
+    value.tools = [{
+      id: 'failed-tool',
+      name: 'exec_command',
+      target: 'pnpm test',
+      status: 'error',
+      startTime: new Date('2026-07-16T08:59:55Z'),
+      endTime: new Date('2026-07-16T08:59:56Z'),
+    }]
+    const lines = renderHud({
+      config: createPreset('full'),
+      state: value,
+      options: { width: 180, height: 20, color: false },
+      now,
+    })
+    expect(lines.join('\n')).toContain('✗ exec_command ×1')
+    expect(lines.join('\n')).not.toContain('✓ exec_command')
+  })
+
   it('keeps the usage label when only a balance is available', () => {
     const value = state()
     value.usage = {

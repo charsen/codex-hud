@@ -1,6 +1,7 @@
 // @env node
 import fs from 'node:fs'
 import process from 'node:process'
+import { getCodexHome } from '../config/paths.js'
 import { findRootSessionById, readSessionBinding, writeSessionBinding } from '../runtime/session-binding.js'
 
 /** Explicit identity is required: cwd/mtime cannot identify a shared-server TUI. */
@@ -27,7 +28,7 @@ export function runBind(args: string[], env: NodeJS.ProcessEnv = process.env): n
   if (!sessionId) {
     throw new Error('bind requires --session-id or CODEX_THREAD_ID.')
   }
-  const session = findRootSessionById(cwd, sessionId, env.CODEX_HOME)
+  const session = findRootSessionById(cwd, sessionId, getCodexHome(env))
   if (!session) {
     throw new Error('The requested root session was not found in this project.')
   }

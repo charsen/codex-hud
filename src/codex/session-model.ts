@@ -1,11 +1,10 @@
 // @env node
 import type { SessionInfo } from '../types/state.js'
 import { spawnSync } from 'node:child_process'
-import fs from 'node:fs'
-import path from 'node:path'
 import process from 'node:process'
 import { getCodexHome } from '../config/paths.js'
 import { setTimedCache } from '../runtime/timed-cache.js'
+import { findCodexStateDatabase } from './session-endpoint.js'
 
 interface SelectedModel {
   model: string
@@ -17,8 +16,8 @@ const cache = new Map<string, { at: number, value: SelectedModel | null }>()
 
 /** Read the selected settings for this exact thread, independently of its running turn. */
 export function readSelectedModel(session: SessionInfo, env = process.env, now = Date.now()): SelectedModel | null {
-  const database = path.join(getCodexHome(env), 'state_5.sqlite')
-  if (!/^[\w-]{1,128}$/.test(session.id) || !fs.existsSync(database))
+  const database = findCodexStateDatabase(getCodexHome(env))
+  if (!/^[\w-]{1,128}$/.test(session.id) || !database)
     return null
   const key = `${database}:${session.id}`
   const cached = cache.get(key)

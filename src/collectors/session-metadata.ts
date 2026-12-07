@@ -6,7 +6,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import { parse } from 'smol-toml'
-import { isOfficialOpenAIEndpoint, resolveProcessEndpoint, resolveSessionEndpoint } from '../codex/session-endpoint.js'
+import { findCodexStateDatabase, isOfficialOpenAIEndpoint, resolveProcessEndpoint, resolveSessionEndpoint } from '../codex/session-endpoint.js'
 import { getCodexHome } from '../config/paths.js'
 import { setTimedCache } from '../runtime/timed-cache.js'
 
@@ -268,13 +268,13 @@ export function collectSessionTitle(session: SessionInfo | null, env: NodeJS.Pro
   if (cached && Date.now() - cached.at < METADATA_CACHE_MS) {
     return cached.title
   }
-  const database = path.join(getCodexHome(env), 'state_5.sqlite')
-  if (!fs.existsSync(database)) {
+  const database = findCodexStateDatabase(getCodexHome(env))
+  if (!database) {
     setTimedCache(titleCache, cacheKey, { at: Date.now(), title: null }, METADATA_CACHE_MAX_AGE_MS, METADATA_CACHE_MAX_ENTRIES)
     return null
   }
   const id = session.id.replaceAll('\'', '\'\'')
-  const result = spawnSync('sqlite3', [database, '-noheader', '-batch', `SELECT CASE WHEN title <> first_user_message THEN title ELSE '' END FROM threads WHERE id='${id}' LIMIT 1;`], {
+  const result = spawnSync('sqlite3', ['-readonly', '-noheader', '-batch', database, `SELECT CASE WHEN title <> first_user_message THEN title ELSE '' END FROM threads WHERE id='${id}' LIMIT 1;`], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'ignore'],
     timeout: 750,

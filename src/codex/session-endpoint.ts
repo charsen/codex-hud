@@ -159,6 +159,17 @@ export function clearEndpointCaches(): void {
  * schema so a Codex upgrade that bumps the suffix keeps working.
  */
 export function findCodexLogDatabase(codexHome: string = getCodexHome()): string | null {
+  return findVersionedDatabase(codexHome, LOG_DATABASE_PATTERN)
+}
+
+const STATE_DATABASE_PATTERN = /^state(?:_(\d+))?\.sqlite$/
+
+/** Codex bumps the numeric state-database suffix across releases, like logs. */
+export function findCodexStateDatabase(codexHome: string = getCodexHome()): string | null {
+  return findVersionedDatabase(codexHome, STATE_DATABASE_PATTERN)
+}
+
+function findVersionedDatabase(codexHome: string, pattern: RegExp): string | null {
   let best: { file: string, version: number } | null = null
   let entries: fs.Dirent[]
   try {
@@ -168,7 +179,7 @@ export function findCodexLogDatabase(codexHome: string = getCodexHome()): string
     return null
   }
   for (const entry of entries) {
-    const match = LOG_DATABASE_PATTERN.exec(entry.name)
+    const match = pattern.exec(entry.name)
     if (!match || !entry.isFile()) {
       continue
     }
@@ -189,7 +200,7 @@ function query(database: string, sql: string, timeout = QUERY_TIMEOUT_MS): strin
   // sqlite3 aborts on the first failing statement but keeps whatever earlier
   // ones already printed, so a broken fallback query must not discard a good
   // answer from the query before it.
-  return typeof result.stdout === 'string' ? result.stdout.split('\n') : []
+  return !result.error && typeof result.stdout === 'string' ? result.stdout.split('\n') : []
 }
 
 export function inspectCodexLogSchema(
@@ -348,7 +359,10 @@ export function resolveProcessSession(
     return remember(null)
   }
   const candidates = ids.map(id => `'${shellSql(id.trim())}'`).join(',')
-  const stateDatabase = path.join(getCodexHome(env), 'state_5.sqlite')
+  const stateDatabase = findCodexStateDatabase(getCodexHome(env))
+  if (!stateDatabase) {
+    return remember(null)
+  }
   const rows = query(stateDatabase, [
     'SELECT id || \'|\' || rollout_path',
     '  FROM threads',
