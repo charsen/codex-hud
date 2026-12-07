@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## 0.10.12 - 2026-12-07
+
+### Fixed
+
+- Stream large rollout JSONL files in bounded chunks, preserve multi-byte UTF-8 characters across reads, and keep HUD state when a rollout temporarily disappears.
+- Discover versioned Codex state databases, cache session metadata, match the active project directory exactly, and raise the rate-limit log query buffer.
+- Render failed tools as failures, honor maximum-width and zero-visibility settings, sanitize untrusted display labels, and bound blocking clipboard/image helper commands.
+
+---
+
+### 修复
+
+- 分块流式解析大型 rollout 文件，跨读取保留多字节 UTF-8 字符，并在会话文件临时消失时保留 HUD 状态。
+- 自动发现版本化的 Codex 状态库，缓存会话元数据，按项目目录精确匹配，并提高额度日志查询的缓冲上限。
+- 工具失败按失败展示，正确应用最大宽度与零值可见项配置，清理不可信展示文本，并限制会阻塞的剪贴板/图片命令。
+
 ## 0.10.11 - 2026-12-03
 
 ### Fixed
