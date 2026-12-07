@@ -9,7 +9,7 @@ function addedDirectories(ctx: RenderContext, prefix: boolean): string[] {
     .filter(root => root.replace(/[\\/]+$/, '') !== projectRoot)
     .slice(0, 5)
     .map((root) => {
-      const name = projectPath(root, 1)
+      const name = safeText(projectPath(root, 1))
       const shortened = name.length > 24 ? `${name.slice(0, 23)}…` : name
       return prefix ? `+${shortened}` : shortened
     })
@@ -105,7 +105,7 @@ export function renderProjectLine(ctx: RenderContext): string | null {
   let project: string | null = null
   if (ctx.config.display.showProject) {
     project = color(
-      projectPath(ctx.state.project.projectRoot, ctx.config.pathLevels),
+      safeText(projectPath(ctx.state.project.projectRoot, ctx.config.pathLevels)),
       ctx.config.colors.project,
       ctx.options.color,
     )

@@ -26,6 +26,7 @@ const MAX_EVENT_AGE_SECONDS = 8 * 24 * 60 * 60
 const RESETLESS_FRESHNESS_MS = 6 * 60 * 60 * 1_000
 const MAX_ROW_LOOKBACK = 200_000
 const MAX_EVENT_CANDIDATES = 1_000
+const MAX_QUERY_OUTPUT_BYTES = 64 * 1024 * 1024
 const SNAPSHOT_FILE_NAME = 'account-usage.json'
 const MAX_STORED_BODY_LENGTH = 16_384
 const CACHE_MAX_AGE_MS = 30 * 60_000
@@ -333,8 +334,9 @@ export function readLatestLoggedRateLimits(
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'ignore'],
     timeout: QUERY_TIMEOUT_MS,
+    maxBuffer: MAX_QUERY_OUTPUT_BYTES,
   })
-  if (typeof result.stdout !== 'string') {
+  if (result.error || result.status !== 0 || typeof result.stdout !== 'string') {
     return remember(previous)
   }
   const origins = new Map<string, string | null>()
@@ -393,8 +395,9 @@ export function inspectLoggedRateLimitTargets(
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'ignore'],
     timeout: QUERY_TIMEOUT_MS,
+    maxBuffer: MAX_QUERY_OUTPUT_BYTES,
   })
-  if (typeof result.stdout !== 'string') {
+  if (result.error || result.status !== 0 || typeof result.stdout !== 'string') {
     return []
   }
   const counts = new Map<string, number>()

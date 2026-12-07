@@ -337,12 +337,16 @@ export class RolloutParser {
     this.reset()
   }
 
-  reset(): void {
-    this.tail.reset()
+  private resetParsedState(): void {
     this.state = initialState()
     this.runningTools.clear()
     this.images.clear()
     this.latestTokenUsage = null
+  }
+
+  reset(): void {
+    this.tail.reset()
+    this.resetParsedState()
   }
 
   getState(): ParsedRolloutState {
@@ -354,15 +358,20 @@ export class RolloutParser {
     if (!this.filePath) {
       return this.getState()
     }
-    const result = this.tail.read(this.filePath)
-    if (result.reset) {
-      this.state = initialState()
-      this.runningTools.clear()
-      this.images.clear()
-      this.latestTokenUsage = null
+    try {
+      this.tail.readEach(
+        this.filePath,
+        line => this.parseLine(line),
+        () => this.resetParsedState(),
+      )
     }
-    for (const line of result.lines) {
-      this.parseLine(line)
+    catch (error) {
+      // A rollout can disappear between the renderer's existence check and
+      // this read. Keep the last good state; the next frame clears the file.
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        throw error
+      }
     }
     return this.getState()
   }

@@ -269,7 +269,12 @@ export async function runRenderCli(args = process.argv.slice(2)): Promise<void> 
       latestSessionId = state.session?.id ?? null
       navigator.copyStatus = 'idle'
     }
-    const width = process.stdout.columns || Number(process.env.COLUMNS) || loaded.config.maxWidth || 120
+    const terminalWidth = process.stdout.columns || Number(process.env.COLUMNS) || 120
+    const width = loaded.config.maxWidth
+      ? loaded.config.forceMaxWidth
+        ? loaded.config.maxWidth
+        : Math.min(terminalWidth, loaded.config.maxWidth)
+      : terminalWidth
     const constrainToViewport = options.once
       || Boolean(options.cmuxPaneId && (cmuxManualHeight || cmuxResizePending))
     const height = hudRenderHeight(options.maxHeight, process.stdout.rows, constrainToViewport)
@@ -337,6 +342,7 @@ export async function runRenderCli(args = process.argv.slice(2)): Promise<void> 
 
   let renderPromise: Promise<void> | null = null
   let renderQueued = false
+  let renderErrorReported = false
   render = (): Promise<void> => {
     if (renderPromise) {
       renderQueued = true
@@ -345,7 +351,17 @@ export async function runRenderCli(args = process.argv.slice(2)): Promise<void> 
     const run = async (): Promise<void> => {
       do {
         renderQueued = false
-        await renderFrame()
+        try {
+          await renderFrame()
+        }
+        catch (error) {
+          // A transient file or collector failure must not terminate a
+          // long-lived HUD pane. Keep the last frame and report once.
+          if (!renderErrorReported) {
+            renderErrorReported = true
+            process.stderr.write(`Codex HUD render error: ${error instanceof Error ? error.message : String(error)}\n`)
+          }
+        }
       } while (renderQueued)
     }
     renderPromise = run().finally(() => {
@@ -403,11 +419,11 @@ export async function runRenderCli(args = process.argv.slice(2)): Promise<void> 
       spawnSync('cmux', [
         'last-pane',
         ...(workspace ? ['--workspace', workspace] : []),
-      ], { stdio: 'ignore' })
+      ], { stdio: 'ignore', timeout: 1_000 })
       return
     }
     if (paneId) {
-      spawnSync('tmux', ['select-pane', '-U'], { stdio: 'ignore' })
+      spawnSync('tmux', ['select-pane', '-U'], { stdio: 'ignore', timeout: 1_000 })
     }
   }
   const closeNavigator = (): void => {

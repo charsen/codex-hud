@@ -4,6 +4,7 @@ import path from 'node:path'
 import process from 'node:process'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { runRenderCli } from './render-cli.js'
+import { visibleWidth } from './render/format.js'
 import { writeSessionBinding } from './runtime/session-binding.js'
 
 let home: string
@@ -73,6 +74,19 @@ describe('running renderer session binding', () => {
     fs.appendFileSync(second, `${JSON.stringify({ type: 'turn_context', payload: { model: 'model-still-second' } })}\n`)
     await vi.waitFor(() => expect(output).toContain('model-still-second'), { timeout: 3000 })
     expect(output).not.toContain('model-first')
+  })
+
+  it('honors a configured maximum width in one-shot renders', async () => {
+    session('width')
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({
+      maxWidth: 40,
+      display: { showAuth: false, showUsage: false },
+    }))
+    output = ''
+    await runRenderCli(['--cwd', home, '--no-color', '--once'])
+    const lines = output.split('\n').filter(Boolean)
+    expect(lines.length).toBeGreaterThan(0)
+    expect(lines.every(line => visibleWidth(line) <= 40)).toBe(true)
   })
 
   it('keeps an explicit --session pinned when the binding points elsewhere', async () => {

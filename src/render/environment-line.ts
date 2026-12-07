@@ -1,5 +1,5 @@
 import type { RenderContext } from '../types/render.js'
-import { formatBytes, progressBar } from './format.js'
+import { formatBytes, progressBar, safeText } from './format.js'
 import { message } from './i18n.js'
 
 export function renderEnvironmentLine(ctx: RenderContext): string | null {
@@ -23,16 +23,16 @@ export function renderEnvironmentLine(ctx: RenderContext): string | null {
   }
   const session = ctx.state.session
   if (ctx.config.display.showApprovalPolicy && session?.approvalPolicy) {
-    parts.push(`${message(ctx.config.language, 'approval')}: ${session.approvalPolicy}`)
+    parts.push(`${message(ctx.config.language, 'approval')}: ${safeText(session.approvalPolicy)}`)
   }
   if (ctx.config.display.showPermissionProfile && session?.permissionProfile) {
-    parts.push(`${message(ctx.config.language, 'permissions')}: ${session.permissionProfile}`)
+    parts.push(`${message(ctx.config.language, 'permissions')}: ${safeText(session.permissionProfile)}`)
   }
   if (ctx.config.display.showSandboxMode && session?.sandboxMode) {
-    parts.push(`${message(ctx.config.language, 'sandbox')}: ${session.sandboxMode}`)
+    parts.push(`${message(ctx.config.language, 'sandbox')}: ${safeText(session.sandboxMode)}`)
   }
   if (ctx.config.display.showCollaborationMode && session?.collaborationMode) {
-    parts.push(`${message(ctx.config.language, 'mode')}: ${session.collaborationMode}`)
+    parts.push(`${message(ctx.config.language, 'mode')}: ${safeText(session.collaborationMode)}`)
   }
   return parts.length > 0 ? parts.join(' │ ') : null
 }

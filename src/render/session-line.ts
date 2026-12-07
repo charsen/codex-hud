@@ -1,6 +1,6 @@
 import type { RenderContext } from '../types/render.js'
 import { color } from './colors.js'
-import { formatDuration, formatTokens } from './format.js'
+import { formatDuration, formatTokens, safeText } from './format.js'
 import { message } from './i18n.js'
 
 function cacheUsage(ctx: RenderContext, inputTokens: number, cachedInputTokens: number): string {
@@ -42,7 +42,7 @@ export function renderSessionLine(ctx: RenderContext): string | null {
     parts.push(`${message(ctx.config.language, 'compactions')}: ${ctx.state.compactCount}`)
   }
   if (ctx.config.display.showCodexVersion && session?.cliVersion) {
-    parts.push(`Codex ${session.cliVersion}`)
+    parts.push(`Codex ${safeText(session.cliVersion)}`)
   }
   if (ctx.config.display.showSessionId && session?.id) {
     parts.push(`${message(ctx.config.language, 'session')}: ${session.id.slice(0, 8)}`)

@@ -1,7 +1,7 @@
 import type { RenderContext } from '../types/render.js'
 import type { UsageWindow } from '../types/state.js'
 import { color } from './colors.js'
-import { formatResetTime, progressBar } from './format.js'
+import { formatResetTime, progressBar, safeText } from './format.js'
 import { message } from './i18n.js'
 
 function renderWindow(ctx: RenderContext, window: UsageWindow): string | null {
@@ -60,7 +60,7 @@ export function renderUsageLine(ctx: RenderContext): string | null {
   )
   if (effectiveUsage < ctx.config.display.usageThreshold) {
     return usage.balanceLabel
-      ? color(`${message(ctx.config.language, 'usage')} ${usage.balanceLabel}`, ctx.config.colors.usage, ctx.options.color)
+      ? color(`${message(ctx.config.language, 'usage')} ${safeText(usage.balanceLabel)}`, ctx.config.colors.usage, ctx.options.color)
       : null
   }
   const secondary = usage.secondary && (
@@ -75,7 +75,7 @@ export function renderUsageLine(ctx: RenderContext): string | null {
     .filter((value): value is string => Boolean(value))
   const parts = [...renderedWindows]
   if (usage.balanceLabel) {
-    parts.push(usage.balanceLabel)
+    parts.push(safeText(usage.balanceLabel))
   }
   if (parts.length === 0) {
     return null

@@ -45,12 +45,6 @@ function normalizedPath(value: string): string {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved
 }
 
-function isWithinProject(candidateCwd: string, targetCwd: string): boolean {
-  const candidate = normalizedPath(candidateCwd)
-  const target = normalizedPath(targetCwd)
-  return candidate === target || candidate.startsWith(`${target}${path.sep}`)
-}
-
 function readFirstLine(filePath: string): string | null {
   const descriptor = fs.openSync(filePath, 'r')
   try {
@@ -124,10 +118,21 @@ function threadSpawnMetadata(source: unknown): Record<string, unknown> | null {
     : null
 }
 
+const candidateCache = new Map<string, { mtimeMs: number, size: number, candidate: SessionCandidate | null }>()
+const MAX_CANDIDATE_CACHE_ENTRIES = 2_048
+
 export function readSessionCandidate(filePath: string): SessionCandidate | null {
   try {
+    // Session metadata is the first line only; cache by file version so a
+    // renderer or discovery poll does not reopen every old rollout.
+    const stat = fs.statSync(filePath)
+    const cached = candidateCache.get(filePath)
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.candidate
+    }
     const line = readFirstLine(filePath)
     if (!line) {
+      candidateCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, candidate: null })
       return null
     }
     const entry = JSON.parse(line) as {
@@ -136,15 +141,16 @@ export function readSessionCandidate(filePath: string): SessionCandidate | null 
       payload?: Record<string, unknown>
     }
     if (entry.type !== 'session_meta' || !entry.payload) {
+      candidateCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, candidate: null })
       return null
     }
     const payload = entry.payload
     const sessionId = payload.session_id ?? payload.id
     const cwd = payload.cwd
     if (typeof sessionId !== 'string' || typeof cwd !== 'string') {
+      candidateCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, candidate: null })
       return null
     }
-    const stat = fs.statSync(filePath)
     const startTime = new Date(
       typeof payload.timestamp === 'string'
         ? payload.timestamp
@@ -152,7 +158,7 @@ export function readSessionCandidate(filePath: string): SessionCandidate | null 
     )
     const source = (payload.thread_source ?? payload.source) as SessionSource | undefined
     const threadSpawn = threadSpawnMetadata(source)
-    return {
+    const candidate: SessionCandidate = {
       path: filePath,
       sessionId,
       cwd,
@@ -168,8 +174,14 @@ export function readSessionCandidate(filePath: string): SessionCandidate | null 
       agentNickname: typeof threadSpawn?.agent_nickname === 'string' ? threadSpawn.agent_nickname : undefined,
       agentRole: typeof threadSpawn?.agent_role === 'string' ? threadSpawn.agent_role : undefined,
     }
+    candidateCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, candidate })
+    if (candidateCache.size > MAX_CANDIDATE_CACHE_ENTRIES) {
+      candidateCache.delete(candidateCache.keys().next().value!)
+    }
+    return candidate
   }
   catch {
+    candidateCache.delete(filePath)
     return null
   }
 }
@@ -188,9 +200,10 @@ export function findActiveSession(options: FindSessionOptions): SessionCandidate
   const maxAgeMs = options.maxAgeMs ?? DEFAULT_MAX_AGE_MS
   const launchedAfterMs = options.launchedAfter?.getTime() ?? 0
   const allowModifiedBeforeLaunch = options.allowModifiedBeforeLaunch ?? true
+  const projectCwd = normalizedPath(options.cwd)
   const candidates = listSessionCandidates(options.codexHome)
     .filter(candidate => !isSubagentSource(candidate.source))
-    .filter(candidate => isWithinProject(candidate.cwd, options.cwd))
+    .filter(candidate => normalizedPath(candidate.cwd) === projectCwd)
     .filter(candidate => candidate.mtimeMs >= now.getTime() - maxAgeMs)
     .filter(candidate => candidate.startTime.getTime() >= launchedAfterMs
       || (allowModifiedBeforeLaunch && candidate.mtimeMs >= launchedAfterMs))

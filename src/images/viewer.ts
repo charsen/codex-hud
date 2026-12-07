@@ -165,13 +165,13 @@ export function createImagePreview(image: SessionImage, width: number, height: n
 
 export function openImage(image: SessionImage): void {
   if (process.platform === 'darwin') {
-    spawnSync('open', [image.path], { stdio: 'ignore' })
+    spawnSync('open', [image.path], { stdio: 'ignore', timeout: 2_000 })
   }
   else if (process.platform === 'win32') {
-    spawnSync('cmd', ['/c', 'start', '', image.path], { stdio: 'ignore' })
+    spawnSync('cmd', ['/c', 'start', '', image.path], { stdio: 'ignore', timeout: 2_000 })
   }
   else {
-    spawnSync('xdg-open', [image.path], { stdio: 'ignore' })
+    spawnSync('xdg-open', [image.path], { stdio: 'ignore', timeout: 2_000 })
   }
 }
 

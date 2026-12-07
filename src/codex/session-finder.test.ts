@@ -78,6 +78,25 @@ describe('session discovery', () => {
     })?.sessionId).toBe('new')
   })
 
+  it('does not borrow a session from a nested directory', () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-session-'))
+    temporaryDirectories.push(directory)
+    const project = path.join(directory, 'project')
+    fs.mkdirSync(project)
+    writeSession(directory, 'nested', {
+      id: 'nested',
+      timestamp: '2026-07-16T09:01:00Z',
+      cwd: path.join(project, 'sub'),
+      source: 'cli',
+    }, new Date('2026-07-16T09:02:00Z'))
+
+    expect(findActiveSession({
+      cwd: project,
+      codexHome: directory,
+      now: new Date('2026-07-16T09:06:00Z'),
+    })).toBeNull()
+  })
+
   it('can ignore an older session that was only modified after launch', () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-session-'))
     temporaryDirectories.push(directory)

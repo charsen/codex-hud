@@ -12,6 +12,7 @@ export function copyText(value: string): boolean {
     const result = spawnSync(command, args, {
       input: value,
       stdio: ['pipe', 'ignore', 'ignore'],
+      timeout: 1_000,
     })
     if (result.status === 0) {
       return true

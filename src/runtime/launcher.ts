@@ -348,7 +348,7 @@ export async function runCodexChild(
   if (!codex) {
     return 127
   }
-  if (waitForClient && sessionName && process.env.TMUX) {
+  if (waitForClient && sessionName && env.TMUX) {
     waitForTmuxClient(sessionName)
   }
   const codexHome = getCodexHome(env)
