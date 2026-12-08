@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+## 0.10.13 - 2026-12-08
+
+### Fixed
+
+- Recover the first frame of very large rollouts from the session header plus a bounded recent tail, then continue with incremental parsing.
+- Cache session discovery, database lookup, model queries, image availability, and parsed-state snapshots to cut repeated filesystem and SQLite work.
+- Cap retained conversation turns, pending tools, and image history while preserving real turn counts.
+- Render failed tools separately, honor width and zero-visibility settings and compact element ordering, sanitize display labels, and bound blocking helper commands.
+
+---
+
+### 修复
+
+- 超大会话首帧改为“会话头 + 有界尾部”恢复，并保持后续增量解析。
+- 缓存会话发现、数据库查找、模型查询、图片可用性与解析快照，减少重复文件系统与 SQLite 开销。
+- 限制保留的会话轮次、待处理工具和图片历史上限，同时保留真实轮次总数。
+- 工具失败单独展示，正确应用宽度、零值可见性与 compact 元素排序，清理展示文本并限制阻塞型辅助命令。
+
 ## 0.10.12 - 2026-12-07
 
 ### Fixed

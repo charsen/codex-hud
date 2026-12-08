@@ -1,6 +1,6 @@
 {
   "name": "codex-hud",
-  "version": "0.10.12+codex.20261207085319",
+  "version": "0.10.13+codex.20261208043308",
   "description": "Persistent Claude HUD-style telemetry and activity display for Codex CLI.",
   "author": {
     "name": "Codex HUD Contributors"

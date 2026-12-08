@@ -828,6 +828,8 @@ const ENDPOINT_CACHE_MS = 3e4;
 const PROCESS_SESSION_CACHE_MS = 1e3;
 const CACHE_MAX_AGE_MS$2 = 30 * 6e4;
 const CACHE_MAX_ENTRIES$2 = 256;
+const DATABASE_CACHE_MS = 3e4;
+const DATABASE_CACHE_MAX_ENTRIES = 32;
 const STORED_ENDPOINT_MAX_AGE_MS = 720 * 60 * 6e4;
 const STORED_ENDPOINT_MAX_ENTRIES = 256;
 const STORED_ENDPOINT_MAX_BYTES = 4 * 1024;
@@ -835,6 +837,7 @@ const NEWEST_FIRST = "ORDER BY ts DESC, id DESC LIMIT 1";
 const WEBSOCKET_CONNECTED = "successfully connected to websocket: ";
 const endpointCache = /* @__PURE__ */ new Map();
 const processSessionCache = /* @__PURE__ */ new Map();
+const databaseCache = /* @__PURE__ */ new Map();
 function storedEndpointDirectory(env) {
 	return path.join(getHudStateDirectory(env), "session-endpoints");
 }
@@ -914,11 +917,24 @@ function findCodexStateDatabase(codexHome = getCodexHome()) {
 	return findVersionedDatabase(codexHome, STATE_DATABASE_PATTERN);
 }
 function findVersionedDatabase(codexHome, pattern) {
+	const key = `${path.resolve(codexHome)}|${pattern.toString()}`;
+	let signature = 0;
+	try {
+		signature = fs.statSync(codexHome).mtimeMs;
+	} catch {}
+	const cached = databaseCache.get(key);
+	const cacheTtl = cached?.value ? DATABASE_CACHE_MS : 1e3;
+	if (cached && cached.signature === signature && Date.now() - cached.at < cacheTtl) return cached.value;
 	let best = null;
 	let entries;
 	try {
 		entries = fs.readdirSync(codexHome, { withFileTypes: true });
 	} catch {
+		databaseCache.set(key, {
+			at: Date.now(),
+			signature,
+			value: null
+		});
 		return null;
 	}
 	for (const entry of entries) {
@@ -930,7 +946,14 @@ function findVersionedDatabase(codexHome, pattern) {
 			version
 		};
 	}
-	return best?.file ?? null;
+	const value = best?.file ?? null;
+	databaseCache.set(key, {
+		at: Date.now(),
+		signature,
+		value
+	});
+	if (databaseCache.size > DATABASE_CACHE_MAX_ENTRIES) databaseCache.delete(databaseCache.keys().next().value);
+	return value;
 }
 function query(database, sql, timeout = QUERY_TIMEOUT_MS$1) {
 	const result = spawnSync("sqlite3", [
@@ -1490,7 +1513,7 @@ function shellCommand(command, args) {
 
 //#endregion
 //#region package.json
-var version = "0.10.12";
+var version = "0.10.13";
 
 //#endregion
 //#region src/version.ts
@@ -2330,7 +2353,10 @@ const SNAPSHOT_FILE_NAME = "account-usage.json";
 const MAX_STORED_BODY_LENGTH = 16384;
 const CACHE_MAX_AGE_MS$1 = 30 * 6e4;
 const CACHE_MAX_ENTRIES$1 = 64;
+const PROCESS_ORIGIN_CACHE_MS = 5 * 6e4;
+const PROCESS_ORIGIN_CACHE_MAX_ENTRIES = 256;
 const cache$3 = /* @__PURE__ */ new Map();
+const processOriginCache = /* @__PURE__ */ new Map();
 function record(value) {
 	return value && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
@@ -2593,7 +2619,16 @@ function readLatestLoggedRateLimits(env = process.env, now = Date.now(), expecte
 		const usage = parseEvent(body);
 		const fresh = usage ? freshUsage(usage, observedAt, now) : null;
 		if (!fresh) continue;
-		const origin = origins.has(processUuid) ? origins.get(processUuid) ?? null : eventOrigin(database, processUuid, timestamp);
+		const originKey = `${database}|${processUuid}`;
+		const cachedOrigin = processOriginCache.get(originKey);
+		const origin = origins.has(processUuid) ? origins.get(processUuid) ?? null : cachedOrigin && now - cachedOrigin.at < PROCESS_ORIGIN_CACHE_MS ? cachedOrigin.origin : eventOrigin(database, processUuid, timestamp);
+		if (!origins.has(processUuid) && origin) {
+			processOriginCache.set(originKey, {
+				at: now,
+				origin
+			});
+			if (processOriginCache.size > PROCESS_ORIGIN_CACHE_MAX_ENTRIES) processOriginCache.delete(processOriginCache.keys().next().value);
+		}
 		origins.set(processUuid, origin);
 		if (!origin || expectedOrigin !== void 0 && origin !== expectedOrigin) continue;
 		if (previous && previous.observedAt >= observedAt) return remember(previous);
@@ -2683,6 +2718,32 @@ function calculateContextUsage(usage, contextWindow) {
 //#endregion
 //#region src/codex/jsonl-tail.ts
 const READ_CHUNK_BYTES = 1024 * 1024;
+const FIRST_LINE_MAX_BYTES = 4 * 1024 * 1024;
+function readFirstLine(filePath) {
+	const descriptor = fs.openSync(filePath, "r");
+	try {
+		const chunks = [];
+		let total = 0;
+		let position = 0;
+		while (total < FIRST_LINE_MAX_BYTES) {
+			const buffer = Buffer.allocUnsafe(Math.min(64 * 1024, FIRST_LINE_MAX_BYTES - total));
+			const bytesRead = fs.readSync(descriptor, buffer, 0, buffer.length, position);
+			if (bytesRead === 0) break;
+			const chunk = buffer.subarray(0, bytesRead);
+			const newline = chunk.indexOf(10);
+			if (newline >= 0) {
+				chunks.push(chunk.subarray(0, newline));
+				return Buffer.concat(chunks).toString("utf8").replace(/\r$/, "");
+			}
+			chunks.push(chunk);
+			total += bytesRead;
+			position += bytesRead;
+		}
+		return chunks.length > 0 ? Buffer.concat(chunks).toString("utf8") : null;
+	} finally {
+		fs.closeSync(descriptor);
+	}
+}
 var JsonlTail = class {
 	offset = 0;
 	remainder = [];
@@ -2691,6 +2752,11 @@ var JsonlTail = class {
 		this.offset = 0;
 		this.remainder = [];
 		this.inode = null;
+	}
+	/** Start the next read at an explicit byte offset (used for a fast tail). */
+	seek(offset) {
+		this.offset = Math.max(0, offset);
+		this.remainder = [];
 	}
 	/**
 	* Read appended lines incrementally and hand each complete line to onLine.
@@ -2763,6 +2829,9 @@ var JsonlTail = class {
 
 //#endregion
 //#region src/codex/rollout-parser.ts
+const MAX_RECENT_CONVERSATION_TURNS = 2e3;
+const MAX_RUNNING_TOOLS = 1e3;
+const MAX_IMAGES = 2e3;
 const MAX_TARGET_LENGTH = 80;
 const IMAGE_EXTENSIONS = /* @__PURE__ */ new Set([
 	".png",
@@ -2789,6 +2858,7 @@ function initialState() {
 		todos: [],
 		goal: null,
 		conversationTurns: [],
+		conversationTurnCount: 0,
 		compactCount: 0
 	};
 }
@@ -2909,6 +2979,11 @@ function registerImagePaths(images, paths, source, createdAt, callId) {
 		createdAt,
 		callId
 	});
+	while (images.size > MAX_IMAGES) {
+		const oldest = images.keys().next().value;
+		if (oldest === void 0) break;
+		images.delete(oldest);
+	}
 }
 function toSessionTokens(usage) {
 	if (!usage) return null;
@@ -2949,10 +3024,16 @@ var RolloutParser = class {
 	filePath = null;
 	runningTools = /* @__PURE__ */ new Map();
 	images = /* @__PURE__ */ new Map();
+	imageAvailability = /* @__PURE__ */ new Map();
 	latestTokenUsage = null;
+	snapshot = null;
+	snapshotAt = 0;
 	captureConversationBodies;
+	maxInitialHistoryBytes;
+	initialHistoryLoaded = false;
 	constructor(options = {}) {
 		this.captureConversationBodies = options.captureConversationBodies ?? true;
+		this.maxInitialHistoryBytes = options.maxInitialHistoryBytes ?? Number.POSITIVE_INFINITY;
 	}
 	setConversationCapture(enabled) {
 		if (enabled === this.captureConversationBodies) return;
@@ -2968,19 +3049,58 @@ var RolloutParser = class {
 		this.state = initialState();
 		this.runningTools.clear();
 		this.images.clear();
+		this.imageAvailability.clear();
 		this.latestTokenUsage = null;
+		this.snapshot = null;
+		this.initialHistoryLoaded = false;
 	}
 	reset() {
 		this.tail.reset();
 		this.resetParsedState();
 	}
 	getState() {
-		this.state.images = Array.from(this.images.values()).filter((image) => imageIsAvailable(image.path));
-		return structuredClone(this.state);
+		const now = Date.now();
+		if (!this.snapshot || now - this.snapshotAt >= 5e3) {
+			this.state.images = Array.from(this.images.values()).filter((image) => this.isImageAvailable(image.path, now));
+			this.snapshot = structuredClone(this.state);
+			this.snapshotAt = now;
+		}
+		return {
+			...this.snapshot,
+			session: this.snapshot.session ? { ...this.snapshot.session } : null,
+			tools: [...this.snapshot.tools],
+			images: [...this.snapshot.images],
+			skills: [...this.snapshot.skills],
+			mcpServers: [...this.snapshot.mcpServers],
+			todos: [...this.snapshot.todos],
+			goal: this.snapshot.goal ? { ...this.snapshot.goal } : null,
+			conversationTurns: [...this.snapshot.conversationTurns]
+		};
+	}
+	isImageAvailable(imagePath, now) {
+		const cached = this.imageAvailability.get(imagePath);
+		if (cached && now - cached.at < 5e3) return cached.available;
+		const available = imageIsAvailable(imagePath);
+		this.imageAvailability.set(imagePath, {
+			at: now,
+			available
+		});
+		if (this.imageAvailability.size > 1024) this.imageAvailability.delete(this.imageAvailability.keys().next().value);
+		return available;
 	}
 	parse() {
 		if (!this.filePath) return this.getState();
 		try {
+			if (!this.initialHistoryLoaded && !this.captureConversationBodies && Number.isFinite(this.maxInitialHistoryBytes)) {
+				const size = fs.statSync(this.filePath).size;
+				if (size > this.maxInitialHistoryBytes) {
+					this.initialHistoryLoaded = true;
+					const firstLine = readFirstLine(this.filePath);
+					if (firstLine) this.parseLine(firstLine);
+					this.tail.seek(size - this.maxInitialHistoryBytes);
+				}
+			}
+			if (!this.initialHistoryLoaded) this.initialHistoryLoaded = true;
 			this.tail.readEach(this.filePath, (line) => this.parseLine(line), () => this.resetParsedState());
 		} catch (error) {
 			const code = error.code;
@@ -2989,6 +3109,7 @@ var RolloutParser = class {
 		return this.getState();
 	}
 	parseLine(line) {
+		this.snapshot = null;
 		let entry;
 		try {
 			entry = JSON.parse(line);
@@ -3054,6 +3175,10 @@ var RolloutParser = class {
 				startTime: timestamp
 			};
 			this.runningTools.set(id, tool);
+			if (this.runningTools.size > MAX_RUNNING_TOOLS) {
+				const oldest = this.runningTools.keys().next().value;
+				if (oldest !== void 0) this.runningTools.delete(oldest);
+			}
 			this.state.tools.push(tool);
 			this.state.tools = this.state.tools.slice(-100);
 			const imageSource = imageSourceForTool(payload.name);
@@ -3090,8 +3215,10 @@ var RolloutParser = class {
 			const userMessage = payload.message.trim();
 			if (userMessage) {
 				const turnId = payload.turn_id ?? this.state.session?.turnId;
+				this.state.conversationTurnCount += 1;
+				if (this.state.conversationTurns.length >= MAX_RECENT_CONVERSATION_TURNS) this.state.conversationTurns.shift();
 				this.state.conversationTurns.push({
-					id: turnId ?? `turn-${String(this.state.conversationTurns.length + 1)}`,
+					id: turnId ?? `turn-${String(this.state.conversationTurnCount)}`,
 					turnId,
 					startedAt: timestamp,
 					userMessage: this.captureConversationBodies ? userMessage : "",
@@ -3162,7 +3289,6 @@ var RolloutParser = class {
 
 //#endregion
 //#region src/codex/session-finder.ts
-const MAX_SESSION_META_BYTES = 4 * 1024 * 1024;
 const DEFAULT_MAX_AGE_MS = 336 * 60 * 60 * 1e3;
 function realPath(value) {
 	try {
@@ -3174,31 +3300,6 @@ function realPath(value) {
 function normalizedPath$1(value) {
 	const resolved = realPath(value);
 	return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-}
-function readFirstLine(filePath) {
-	const descriptor = fs.openSync(filePath, "r");
-	try {
-		const chunks = [];
-		let total = 0;
-		let position = 0;
-		while (total < MAX_SESSION_META_BYTES) {
-			const buffer = Buffer.allocUnsafe(Math.min(64 * 1024, MAX_SESSION_META_BYTES - total));
-			const bytesRead = fs.readSync(descriptor, buffer, 0, buffer.length, position);
-			if (bytesRead === 0) break;
-			const chunk = buffer.subarray(0, bytesRead);
-			const newline = chunk.indexOf(10);
-			if (newline >= 0) {
-				chunks.push(chunk.subarray(0, newline));
-				return Buffer.concat(chunks).toString("utf8").replace(/\r$/, "");
-			}
-			chunks.push(chunk);
-			total += bytesRead;
-			position += bytesRead;
-		}
-		return chunks.length > 0 ? Buffer.concat(chunks).toString("utf8") : null;
-	} finally {
-		fs.closeSync(descriptor);
-	}
 }
 function collectRolloutPaths(directory, output) {
 	let entries;
@@ -3229,7 +3330,36 @@ function threadSpawnMetadata(source) {
 	return direct && typeof direct === "object" && !Array.isArray(direct) ? direct : null;
 }
 const candidateCache = /* @__PURE__ */ new Map();
+const pathListCache = /* @__PURE__ */ new Map();
 const MAX_CANDIDATE_CACHE_ENTRIES = 2048;
+const SESSION_PATH_CACHE_MS = 5e3;
+function sessionDirectorySignature(codexHome) {
+	const sessionsDirectory = path.join(codexHome, "sessions");
+	let signature = 0;
+	const visit = (directory) => {
+		let entries;
+		try {
+			entries = fs.readdirSync(directory, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const entry of entries) {
+			if (!entry.isDirectory()) continue;
+			const child = path.join(directory, entry.name);
+			try {
+				signature = Math.max(signature, fs.statSync(child).mtimeMs);
+			} catch {}
+			visit(child);
+		}
+	};
+	try {
+		signature = fs.statSync(sessionsDirectory).mtimeMs;
+	} catch {
+		return 0;
+	}
+	visit(sessionsDirectory);
+	return signature;
+}
 function readSessionCandidate(filePath) {
 	try {
 		const stat = fs.statSync(filePath);
@@ -3291,10 +3421,28 @@ function readSessionCandidate(filePath) {
 		return null;
 	}
 }
-function listSessionCandidates(codexHome = getCodexHome()) {
+function listRolloutPaths(codexHome, fresh) {
+	const key = path.resolve(codexHome);
+	let signature = 0;
+	if (!fresh) {
+		const cached = pathListCache.get(key);
+		signature = sessionDirectorySignature(codexHome);
+		if (cached && Date.now() - cached.at < SESSION_PATH_CACHE_MS && cached.signature === signature) return cached.paths;
+	}
 	const paths = [];
 	collectRolloutPaths(path.join(codexHome, "sessions"), paths);
-	return paths.flatMap((filePath) => {
+	if (!fresh) {
+		pathListCache.set(key, {
+			at: Date.now(),
+			signature,
+			paths
+		});
+		if (pathListCache.size > 32) pathListCache.delete(pathListCache.keys().next().value);
+	}
+	return paths;
+}
+function listSessionCandidates(codexHome = getCodexHome(), options = {}) {
+	return listRolloutPaths(codexHome, options.fresh === true).flatMap((filePath) => {
 		const candidate = readSessionCandidate(filePath);
 		return candidate ? [candidate] : [];
 	});
@@ -6140,8 +6288,8 @@ function renderSessionLine(ctx) {
 //#endregion
 //#region src/render/turns-line.ts
 function renderTurnsLine(ctx) {
-	if (!ctx.config.display.showTurns || ctx.state.conversationTurns.length === 0) return null;
-	const count = ctx.state.conversationTurns.length;
+	const count = ctx.state.conversationTurnCount ?? ctx.state.conversationTurns.length;
+	if (!ctx.config.display.showTurns || count === 0) return null;
 	return `${color(`↕ ${message(ctx.config.language, "turns")}`, ctx.config.colors.label, ctx.options.color)}: ${String(count)} · ${message(ctx.config.language, "navigate")}`;
 }
 
@@ -6251,14 +6399,26 @@ function expandedLines(ctx) {
 	return lines;
 }
 function compactLines(ctx) {
-	const rendered = [
-		renderProjectLine(ctx),
-		renderContextLine(ctx),
-		renderUsageLine(ctx),
-		renderPromptCacheLine(ctx),
-		renderEnvironmentLine(ctx),
-		renderSessionLine(ctx)
-	].filter((line) => Boolean(line));
+	const orderIndex = new Map(ctx.config.elementOrder.map((element, index) => [element, index]));
+	const byOrder = (left, right) => (orderIndex.get(left) ?? Number.MAX_SAFE_INTEGER) - (orderIndex.get(right) ?? Number.MAX_SAFE_INTEGER);
+	const headerElements = [
+		"project",
+		"context",
+		"usage",
+		"promptCache",
+		"environment",
+		"sessionTime"
+	];
+	const activityElements = [
+		"memory",
+		"tools",
+		"skills",
+		"mcp",
+		"agents",
+		"todos",
+		"turns"
+	];
+	const rendered = headerElements.sort(byOrder).map((element) => renderElement(ctx, element)).filter((line) => Boolean(line));
 	const lines = [];
 	const overflow = [];
 	for (const value of rendered) {
@@ -6267,16 +6427,9 @@ function compactLines(ctx) {
 		overflow.push(...rest.filter(Boolean));
 	}
 	const combined = lines.join(" │ ");
-	const activity = [
-		renderMemoryLine(ctx),
-		renderToolsLine(ctx),
-		renderSkillsLine(ctx),
-		renderMcpLine(ctx),
-		renderAgentsLine(ctx),
-		renderTodosLine(ctx),
-		renderTurnsLine(ctx),
-		renderImagesLine(ctx)
-	].filter((line) => Boolean(line)).flatMap((line) => line.split("\n"));
+	const activity = activityElements.sort(byOrder).map((element) => renderElement(ctx, element)).filter((line) => Boolean(line)).flatMap((line) => line.split("\n"));
+	const images = renderImagesLine(ctx);
+	if (images) activity.push(...images.split("\n").filter(Boolean));
 	return [
 		combined,
 		...overflow,
@@ -6437,15 +6590,29 @@ function settleCmuxPaneHeight(currentRows, managedHeight, selfFraction, geometry
 
 //#endregion
 //#region src/codex/session-model.ts
+const MODEL_QUERY_CACHE_MS = 5e3;
 const cache$2 = /* @__PURE__ */ new Map();
+function latestDatabaseMtime(database) {
+	let mtimeMs = 0;
+	try {
+		mtimeMs = fs.statSync(database).mtimeMs;
+	} catch {
+		return 0;
+	}
+	try {
+		mtimeMs = Math.max(mtimeMs, fs.statSync(`${database}-wal`).mtimeMs);
+	} catch {}
+	return mtimeMs;
+}
 /** Read the selected settings for this exact thread, independently of its running turn. */
 function readSelectedModel(session, env = process.env, now = Date.now()) {
 	const database = findCodexStateDatabase(getCodexHome(env));
 	if (!/^[\w-]{1,128}$/.test(session.id) || !database) return null;
 	const key = `${database}:${session.id}`;
+	const mtimeMs = latestDatabaseMtime(database);
 	const cached = cache$2.get(key);
 	let value = cached?.value ?? null;
-	if (!cached || now - cached.at >= 1e3) {
+	if (!cached || now - cached.at >= MODEL_QUERY_CACHE_MS || cached.mtimeMs !== mtimeMs) {
 		value = null;
 		try {
 			const result = spawnSync("sqlite3", [
@@ -6470,6 +6637,7 @@ function readSelectedModel(session, env = process.env, now = Date.now()) {
 		} catch {}
 		setTimedCache(cache$2, key, {
 			at: now,
+			mtimeMs,
 			value
 		}, 6e4, 256);
 	}
@@ -7016,6 +7184,7 @@ function buildHudState(cwd, rollout, sessionStart, config, now = /* @__PURE__ */
 		todos: rollout.todos,
 		goal: rollout.goal,
 		conversationTurns: rollout.conversationTurns,
+		conversationTurnCount: rollout.conversationTurnCount,
 		compactCount: rollout.compactCount,
 		memory: config.display.showMemoryUsage ? collectMemoryInfo() : null,
 		auth: auth && queriedUsage?.balanceLabel ? {
@@ -7028,4 +7197,4 @@ function buildHudState(cwd, rollout, sessionStart, config, now = /* @__PURE__ */
 
 //#endregion
 export { getConfigPath as $, RolloutParser as A, evaluateUsageTrust as B, readSessionBinding as C, waitForRootSessionById as D, waitForNewRootSession as E, readConfiguredExternalUsage as F, hasTrustedOpenAiAuth as G, findExecutable as H, resolveUsageData as I, isOfficialOpenAIEndpoint as J, findCodexLogDatabase as K, readCachedAccountUsage as L, persistRolloutRateLimits as M, readLatestLoggedRateLimits as N, writeSessionBinding as O, readCachedConfiguredExternalUsage as P, getCodexHome as Q, refreshAccountUsage as R, findRootSessionById as S, snapshotRootSessions as T, shellCommand as U, HUD_VERSION as V, shellQuote as W, resolveProcessSession as X, resolveProcessEndpoint as Y, resolveSessionEndpoint as Z, DEFAULT_GENERAL_EXTERNAL_USAGE_QUERY as _, resizeCmuxPane as a, createSessionBindingPath as b, renderHud as c, sliceAnsi as d, getHudStateDirectory as et, loadConfig as f, DEFAULT_CONFIG as g, rawConfigVersion as h, readCmuxPaneGeometry as i, inspectLoggedRateLimitTargets as j, findActiveSession as k, truncateAnsi as l, applyConfigMigrations as m, desiredPaneHeight as n, resizeHudPane as o, reloadConfig as p, inspectCodexLogSchema as q, hudRenderHeight as r, settleCmuxPaneHeight as s, buildHudState as t, getLegacyStateDirectory as tt, visibleWidth as u, LATE_DISCOVERY_GRACE_MS as v, sessionClaimGuard as w, findLateRootSession as x, acquireSessionDiscoveryLock as y, selectAccountUsage as z };
-//# sourceMappingURL=state-Bad3B-C4.mjs.map
+//# sourceMappingURL=state-kzQa0hAZ.mjs.map
