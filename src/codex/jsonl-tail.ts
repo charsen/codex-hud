@@ -8,6 +8,36 @@ export interface JsonlReadResult {
 }
 
 const READ_CHUNK_BYTES = 1024 * 1024
+const FIRST_LINE_MAX_BYTES = 4 * 1024 * 1024
+
+export function readFirstLine(filePath: string): string | null {
+  const descriptor = fs.openSync(filePath, 'r')
+  try {
+    const chunks: Buffer[] = []
+    let total = 0
+    let position = 0
+    while (total < FIRST_LINE_MAX_BYTES) {
+      const buffer = Buffer.allocUnsafe(Math.min(64 * 1024, FIRST_LINE_MAX_BYTES - total))
+      const bytesRead = fs.readSync(descriptor, buffer, 0, buffer.length, position)
+      if (bytesRead === 0) {
+        break
+      }
+      const chunk = buffer.subarray(0, bytesRead)
+      const newline = chunk.indexOf(10)
+      if (newline >= 0) {
+        chunks.push(chunk.subarray(0, newline))
+        return Buffer.concat(chunks).toString('utf8').replace(/\r$/, '')
+      }
+      chunks.push(chunk)
+      total += bytesRead
+      position += bytesRead
+    }
+    return chunks.length > 0 ? Buffer.concat(chunks).toString('utf8') : null
+  }
+  finally {
+    fs.closeSync(descriptor)
+  }
+}
 
 export class JsonlTail {
   private offset = 0
@@ -18,6 +48,12 @@ export class JsonlTail {
     this.offset = 0
     this.remainder = []
     this.inode = null
+  }
+
+  /** Start the next read at an explicit byte offset (used for a fast tail). */
+  seek(offset: number): void {
+    this.offset = Math.max(0, offset)
+    this.remainder = []
   }
 
   /**

@@ -187,6 +187,7 @@ export interface HudState {
   todos: TodoItem[]
   goal: GoalState | null
   conversationTurns: ConversationTurn[]
+  conversationTurnCount?: number
   compactCount: number
   memory: MemoryInfo | null
   auth: AuthInfo | null

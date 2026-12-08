@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { findActiveSession, isSubagentSource, readSessionCandidate } from './session-finder.js'
+import { findActiveSession, isSubagentSource, listSessionCandidates, readSessionCandidate } from './session-finder.js'
 
 const temporaryDirectories: string[] = []
 
@@ -45,6 +45,26 @@ describe('session discovery', () => {
       cwd: '/work/demo',
       source: 'cli',
     })
+  })
+
+  it('refreshes cached session paths when a new rollout appears', () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-session-'))
+    temporaryDirectories.push(directory)
+    writeSession(directory, 'first', {
+      id: 'first',
+      timestamp: '2026-07-16T08:00:00Z',
+      cwd: '/work/demo',
+      source: 'cli',
+    }, new Date('2026-07-16T08:01:00Z'))
+    expect(listSessionCandidates(directory)).toHaveLength(1)
+
+    writeSession(directory, 'second', {
+      id: 'second',
+      timestamp: '2026-07-16T08:02:00Z',
+      cwd: '/work/demo',
+      source: 'cli',
+    }, new Date('2026-07-16T08:03:00Z'))
+    expect(listSessionCandidates(directory)).toHaveLength(2)
   })
 
   it('selects the newest matching root session', () => {

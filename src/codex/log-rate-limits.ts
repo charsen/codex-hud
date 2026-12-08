@@ -31,8 +31,11 @@ const SNAPSHOT_FILE_NAME = 'account-usage.json'
 const MAX_STORED_BODY_LENGTH = 16_384
 const CACHE_MAX_AGE_MS = 30 * 60_000
 const CACHE_MAX_ENTRIES = 64
+const PROCESS_ORIGIN_CACHE_MS = 5 * 60_000
+const PROCESS_ORIGIN_CACHE_MAX_ENTRIES = 256
 
 const cache = new Map<string, { at: number, value: LoggedUsageSnapshot | null }>()
+const processOriginCache = new Map<string, { at: number, origin: string }>()
 
 export interface LoggedRateLimitTarget {
   target: string
@@ -356,9 +359,19 @@ export function readLatestLoggedRateLimits(
       // events must be dropped before their origin is ever looked up.
       continue
     }
+    const originKey = `${database}|${processUuid}`
+    const cachedOrigin = processOriginCache.get(originKey)
     const origin = origins.has(processUuid)
       ? origins.get(processUuid) ?? null
-      : eventOrigin(database, processUuid, timestamp)
+      : cachedOrigin && now - cachedOrigin.at < PROCESS_ORIGIN_CACHE_MS
+        ? cachedOrigin.origin
+        : eventOrigin(database, processUuid, timestamp)
+    if (!origins.has(processUuid) && origin) {
+      processOriginCache.set(originKey, { at: now, origin })
+      if (processOriginCache.size > PROCESS_ORIGIN_CACHE_MAX_ENTRIES) {
+        processOriginCache.delete(processOriginCache.keys().next().value!)
+      }
+    }
     origins.set(processUuid, origin)
     if (!origin || (expectedOrigin !== undefined && origin !== expectedOrigin)) {
       continue

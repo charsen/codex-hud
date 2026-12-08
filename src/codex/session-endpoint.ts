@@ -27,6 +27,8 @@ const ENDPOINT_CACHE_MS = 30_000
 const PROCESS_SESSION_CACHE_MS = 1_000
 const CACHE_MAX_AGE_MS = 30 * 60_000
 const CACHE_MAX_ENTRIES = 256
+const DATABASE_CACHE_MS = 30_000
+const DATABASE_CACHE_MAX_ENTRIES = 32
 const STORED_ENDPOINT_MAX_AGE_MS = 30 * 24 * 60 * 60_000
 const STORED_ENDPOINT_MAX_ENTRIES = 256
 const STORED_ENDPOINT_MAX_BYTES = 4 * 1024
@@ -37,6 +39,7 @@ const WEBSOCKET_CONNECTED = 'successfully connected to websocket: '
 
 const endpointCache = new Map<string, { at: number, value: SessionEndpoint | null }>()
 const processSessionCache = new Map<string, { at: number, value: ProcessSession | null }>()
+const databaseCache = new Map<string, { at: number, signature: number, value: string | null }>()
 
 interface StoredEndpoint {
   version: 1
@@ -152,6 +155,7 @@ function writeStoredEndpoint(
 export function clearEndpointCaches(): void {
   endpointCache.clear()
   processSessionCache.clear()
+  databaseCache.clear()
 }
 
 /**
@@ -170,12 +174,26 @@ export function findCodexStateDatabase(codexHome: string = getCodexHome()): stri
 }
 
 function findVersionedDatabase(codexHome: string, pattern: RegExp): string | null {
+  const key = `${path.resolve(codexHome)}|${pattern.toString()}`
+  let signature = 0
+  try {
+    signature = fs.statSync(codexHome).mtimeMs
+  }
+  catch {
+    // A missing directory is handled by the scan below.
+  }
+  const cached = databaseCache.get(key)
+  const cacheTtl = cached?.value ? DATABASE_CACHE_MS : 1_000
+  if (cached && cached.signature === signature && Date.now() - cached.at < cacheTtl) {
+    return cached.value
+  }
   let best: { file: string, version: number } | null = null
   let entries: fs.Dirent[]
   try {
     entries = fs.readdirSync(codexHome, { withFileTypes: true })
   }
   catch {
+    databaseCache.set(key, { at: Date.now(), signature, value: null })
     return null
   }
   for (const entry of entries) {
@@ -188,7 +206,12 @@ function findVersionedDatabase(codexHome: string, pattern: RegExp): string | nul
       best = { file: path.join(codexHome, entry.name), version }
     }
   }
-  return best?.file ?? null
+  const value = best?.file ?? null
+  databaseCache.set(key, { at: Date.now(), signature, value })
+  if (databaseCache.size > DATABASE_CACHE_MAX_ENTRIES) {
+    databaseCache.delete(databaseCache.keys().next().value!)
+  }
+  return value
 }
 
 function query(database: string, sql: string, timeout = QUERY_TIMEOUT_MS): string[] {

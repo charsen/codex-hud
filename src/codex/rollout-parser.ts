@@ -25,10 +25,13 @@ import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import { calculateContextUsage } from './context-usage.js'
-import { JsonlTail } from './jsonl-tail.js'
+import { JsonlTail, readFirstLine } from './jsonl-tail.js'
 import { mergeUsageData, normalizeAccountRateLimits, observeUsage } from './rate-limits.js'
 
 const MAX_RECENT_TOOLS = 100
+const MAX_RECENT_CONVERSATION_TURNS = 2_000
+const MAX_RUNNING_TOOLS = 1_000
+const MAX_IMAGES = 2_000
 const MAX_TARGET_LENGTH = 80
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.tif', '.tiff'])
 const IMAGE_PATH_PATTERN = /(?:^|[\s"'`(])(\/[^\s"'`),;]+\.(?:png|jpe?g|webp|gif|bmp|tiff?)|[a-z]:[\\/][^\s"'`),;]+\.(?:png|jpe?g|webp|gif|bmp|tiff?))(?:$|[\s"'`),;.])/gi
@@ -46,6 +49,7 @@ export interface ParsedRolloutState {
   todos: TodoItem[]
   goal: GoalState | null
   conversationTurns: ConversationTurn[]
+  conversationTurnCount: number
   compactCount: number
 }
 
@@ -63,6 +67,7 @@ function initialState(): ParsedRolloutState {
     todos: [],
     goal: null,
     conversationTurns: [],
+    conversationTurnCount: 0,
     compactCount: 0,
   }
 }
@@ -257,6 +262,13 @@ function registerImagePaths(
       images.set(imagePath, { path: imagePath, source, createdAt, callId })
     }
   }
+  while (images.size > MAX_IMAGES) {
+    const oldest = images.keys().next().value
+    if (oldest === undefined) {
+      break
+    }
+    images.delete(oldest)
+  }
 }
 
 function toSessionTokens(usage: TokenUsage | undefined): SessionTokenUsage | null {
@@ -314,11 +326,17 @@ export class RolloutParser {
   private filePath: string | null = null
   private readonly runningTools = new Map<string, ToolEntry>()
   private readonly images = new Map<string, SessionImage>()
+  private readonly imageAvailability = new Map<string, { at: number, available: boolean }>()
   private latestTokenUsage: TokenUsageInfo | null = null
+  private snapshot: ParsedRolloutState | null = null
+  private snapshotAt = 0
   private captureConversationBodies: boolean
+  private readonly maxInitialHistoryBytes: number
+  private initialHistoryLoaded = false
 
-  constructor(options: { captureConversationBodies?: boolean } = {}) {
+  constructor(options: { captureConversationBodies?: boolean, maxInitialHistoryBytes?: number } = {}) {
     this.captureConversationBodies = options.captureConversationBodies ?? true
+    this.maxInitialHistoryBytes = options.maxInitialHistoryBytes ?? Number.POSITIVE_INFINITY
   }
 
   setConversationCapture(enabled: boolean): void {
@@ -341,7 +359,10 @@ export class RolloutParser {
     this.state = initialState()
     this.runningTools.clear()
     this.images.clear()
+    this.imageAvailability.clear()
     this.latestTokenUsage = null
+    this.snapshot = null
+    this.initialHistoryLoaded = false
   }
 
   reset(): void {
@@ -350,8 +371,36 @@ export class RolloutParser {
   }
 
   getState(): ParsedRolloutState {
-    this.state.images = Array.from(this.images.values()).filter(image => imageIsAvailable(image.path))
-    return structuredClone(this.state)
+    const now = Date.now()
+    if (!this.snapshot || now - this.snapshotAt >= 5_000) {
+      this.state.images = Array.from(this.images.values()).filter(image => this.isImageAvailable(image.path, now))
+      this.snapshot = structuredClone(this.state)
+      this.snapshotAt = now
+    }
+    return {
+      ...this.snapshot,
+      session: this.snapshot.session ? { ...this.snapshot.session } : null,
+      tools: [...this.snapshot.tools],
+      images: [...this.snapshot.images],
+      skills: [...this.snapshot.skills],
+      mcpServers: [...this.snapshot.mcpServers],
+      todos: [...this.snapshot.todos],
+      goal: this.snapshot.goal ? { ...this.snapshot.goal } : null,
+      conversationTurns: [...this.snapshot.conversationTurns],
+    }
+  }
+
+  private isImageAvailable(imagePath: string, now: number): boolean {
+    const cached = this.imageAvailability.get(imagePath)
+    if (cached && now - cached.at < 5_000) {
+      return cached.available
+    }
+    const available = imageIsAvailable(imagePath)
+    this.imageAvailability.set(imagePath, { at: now, available })
+    if (this.imageAvailability.size > 1_024) {
+      this.imageAvailability.delete(this.imageAvailability.keys().next().value!)
+    }
+    return available
   }
 
   parse(): ParsedRolloutState {
@@ -359,6 +408,22 @@ export class RolloutParser {
       return this.getState()
     }
     try {
+      if (!this.initialHistoryLoaded && !this.captureConversationBodies && Number.isFinite(this.maxInitialHistoryBytes)) {
+        const size = fs.statSync(this.filePath).size
+        if (size > this.maxInitialHistoryBytes) {
+          this.initialHistoryLoaded = true
+          const firstLine = readFirstLine(this.filePath)
+          if (firstLine) {
+            this.parseLine(firstLine)
+          }
+          // Keep the recent tail (and the first line above) instead of
+          // replaying a multi-hundred-megabyte history on first render.
+          this.tail.seek(size - this.maxInitialHistoryBytes)
+        }
+      }
+      if (!this.initialHistoryLoaded) {
+        this.initialHistoryLoaded = true
+      }
       this.tail.readEach(
         this.filePath,
         line => this.parseLine(line),
@@ -377,6 +442,7 @@ export class RolloutParser {
   }
 
   private parseLine(line: string): void {
+    this.snapshot = null
     let entry: RolloutEntry
     try {
       entry = JSON.parse(line) as RolloutEntry
@@ -460,6 +526,12 @@ export class RolloutParser {
         startTime: timestamp,
       }
       this.runningTools.set(id, tool)
+      if (this.runningTools.size > MAX_RUNNING_TOOLS) {
+        const oldest = this.runningTools.keys().next().value
+        if (oldest !== undefined) {
+          this.runningTools.delete(oldest)
+        }
+      }
       this.state.tools.push(tool)
       this.state.tools = this.state.tools.slice(-MAX_RECENT_TOOLS)
       const imageSource = imageSourceForTool(payload.name)
@@ -533,8 +605,12 @@ export class RolloutParser {
       const userMessage = payload.message.trim()
       if (userMessage) {
         const turnId = payload.turn_id ?? this.state.session?.turnId
+        this.state.conversationTurnCount += 1
+        if (this.state.conversationTurns.length >= MAX_RECENT_CONVERSATION_TURNS) {
+          this.state.conversationTurns.shift()
+        }
         this.state.conversationTurns.push({
-          id: turnId ?? `turn-${String(this.state.conversationTurns.length + 1)}`,
+          id: turnId ?? `turn-${String(this.state.conversationTurnCount)}`,
           turnId,
           startedAt: timestamp,
           userMessage: this.captureConversationBodies ? userMessage : '',
