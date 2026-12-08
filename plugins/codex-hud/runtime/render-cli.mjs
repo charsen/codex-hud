@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { A as RolloutParser, B as evaluateUsageTrust, C as readSessionBinding, F as readConfiguredExternalUsage, G as hasTrustedOpenAiAuth, J as isOfficialOpenAIEndpoint, L as readCachedAccountUsage, M as persistRolloutRateLimits, N as readLatestLoggedRateLimits, O as writeSessionBinding, P as readCachedConfiguredExternalUsage, R as refreshAccountUsage, V as HUD_VERSION, X as resolveProcessSession, Y as resolveProcessEndpoint, Z as resolveSessionEndpoint, a as resizeCmuxPane, c as renderHud, d as sliceAnsi, f as loadConfig, i as readCmuxPaneGeometry, k as findActiveSession, l as truncateAnsi, n as desiredPaneHeight, o as resizeHudPane, p as reloadConfig, r as hudRenderHeight, s as settleCmuxPaneHeight, t as buildHudState, u as visibleWidth } from "./state-Bad3B-C4.mjs";
+import { A as RolloutParser, B as evaluateUsageTrust, C as readSessionBinding, F as readConfiguredExternalUsage, G as hasTrustedOpenAiAuth, J as isOfficialOpenAIEndpoint, L as readCachedAccountUsage, M as persistRolloutRateLimits, N as readLatestLoggedRateLimits, O as writeSessionBinding, P as readCachedConfiguredExternalUsage, R as refreshAccountUsage, V as HUD_VERSION, X as resolveProcessSession, Y as resolveProcessEndpoint, Z as resolveSessionEndpoint, a as resizeCmuxPane, c as renderHud, d as sliceAnsi, f as loadConfig, i as readCmuxPaneGeometry, k as findActiveSession, l as truncateAnsi, n as desiredPaneHeight, o as resizeHudPane, p as reloadConfig, r as hudRenderHeight, s as settleCmuxPaneHeight, t as buildHudState, u as visibleWidth } from "./state-kzQa0hAZ.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -472,7 +472,10 @@ function parseOptions(args) {
 async function runRenderCli(args = process.argv.slice(2)) {
 	const options = parseOptions(args);
 	let loaded = loadConfig();
-	const parser = new RolloutParser({ captureConversationBodies: false });
+	const parser = new RolloutParser({
+		captureConversationBodies: false,
+		maxInitialHistoryBytes: 8 * 1024 * 1024
+	});
 	const navigator = createNavigatorState();
 	const imageViewer = createImageViewerState();
 	let currentSessionPath = options.sessionPath;
@@ -488,8 +491,8 @@ async function runRenderCli(args = process.argv.slice(2)) {
 	let cmuxManualHeight = false;
 	let cmuxResizePending = false;
 	let cmuxSelfFraction = null;
-	let latestTurns = parser.getState().conversationTurns;
-	let latestImages = parser.getState().images;
+	let latestTurns = [];
+	let latestImages = [];
 	let latestSessionId = null;
 	let codexPid = null;
 	const paneId = process.env.TMUX_PANE ?? null;
