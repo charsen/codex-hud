@@ -75,6 +75,7 @@ export function buildHudState(
     todos: rollout.todos,
     goal: rollout.goal,
     conversationTurns: rollout.conversationTurns,
+    conversationTurnCount: rollout.conversationTurnCount,
     compactCount: rollout.compactCount,
     memory: config.display.showMemoryUsage ? collectMemoryInfo() : null,
     auth: auth && queriedUsage?.balanceLabel ? { ...auth, balanceLabel: queriedUsage.balanceLabel } : auth,

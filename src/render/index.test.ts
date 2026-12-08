@@ -246,6 +246,26 @@ describe('hud renderer', () => {
     expect(lines.join('\n')).not.toContain('Tools:')
   })
 
+  it('uses the total turn count when retained turns are capped', () => {
+    const value = state()
+    value.conversationTurns = [
+      {
+        id: 'recent-turn',
+        startedAt: new Date('2026-07-16T08:10:00Z'),
+        userMessage: 'Recent turn',
+        assistantMessage: '',
+      },
+    ]
+    value.conversationTurnCount = 2_005
+    const lines = renderHud({
+      config: createPreset('full'),
+      state: value,
+      options: { width: 180, height: 20, color: false },
+      now,
+    })
+    expect(lines.join('\n')).toContain('Turns: 2005')
+  })
+
   it('renders failed tools as errors instead of successful completions', () => {
     const value = state()
     value.tools = [{
@@ -323,6 +343,19 @@ describe('hud renderer', () => {
     expect(completed.join('\n')).not.toContain('Goal:')
     expect(complete.join('\n')).not.toContain('Goal:')
     expect(completed).toHaveLength(active.length - 1)
+  })
+
+  it('honors elementOrder in the compact layout', () => {
+    const config = createPreset('minimal')
+    config.lineLayout = 'compact'
+    config.elementOrder = ['context', 'project']
+    const lines = renderHud({
+      config,
+      state: state(),
+      options: { width: 120, height: 8, color: false },
+      now,
+    })
+    expect(lines[0]?.trimStart().startsWith('Context')).toBe(true)
   })
 
   it('renders a compact one-line identity with activity below it', () => {

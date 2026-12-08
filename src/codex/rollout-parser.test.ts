@@ -188,6 +188,72 @@ describe('rollout parser', () => {
     ])
   })
 
+  it('caps retained conversation turns while keeping the total count', () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-turns-'))
+    temporaryDirectories.push(directory)
+    const filePath = path.join(directory, 'rollout.jsonl')
+    const lines = [JSON.stringify({
+      timestamp: '2026-07-16T08:00:00Z',
+      type: 'session_meta',
+      payload: { id: 'turns-session', cwd: directory },
+    })]
+    for (let index = 0; index < 2_005; index += 1) {
+      lines.push(JSON.stringify({
+        timestamp: `2026-07-16T08:00:${String(index % 60).padStart(2, '0')}Z`,
+        type: 'event_msg',
+        payload: { type: 'user_message', message: `message ${index}` },
+      }))
+    }
+    fs.writeFileSync(filePath, `${lines.join('\n')}\n`)
+    const parser = new RolloutParser({ captureConversationBodies: false })
+    parser.setFile(filePath)
+    const state = parser.parse()
+    expect(state.conversationTurnCount).toBe(2_005)
+    expect(state.conversationTurns).toHaveLength(2_000)
+    expect(state.conversationTurns.at(-1)?.userMessage).toBe('')
+  })
+
+  it('uses a bounded tail for a huge initial rollout while keeping session metadata', () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-fast-tail-'))
+    temporaryDirectories.push(directory)
+    const filePath = path.join(directory, 'rollout.jsonl')
+    const lines = [JSON.stringify({
+      timestamp: '2026-07-16T08:00:00Z',
+      type: 'session_meta',
+      payload: { id: 'fast-tail-session', cwd: directory },
+    })]
+    for (let index = 0; index < 200; index += 1) {
+      lines.push(JSON.stringify({
+        timestamp: '2026-07-16T08:00:01Z',
+        type: 'event_msg',
+        payload: { type: 'noop', message: 'x'.repeat(40) },
+      }))
+    }
+    lines.push(JSON.stringify({
+      timestamp: '2026-07-16T08:00:02Z',
+      type: 'event_msg',
+      payload: { type: 'context_compacted' },
+    }))
+    fs.writeFileSync(filePath, `${lines.join('\n')}\n`)
+    const parser = new RolloutParser({ captureConversationBodies: false, maxInitialHistoryBytes: 512 })
+    parser.setFile(filePath)
+    const state = parser.parse()
+    expect(state.session?.id).toBe('fast-tail-session')
+    expect(state.compactCount).toBe(1)
+  })
+
+  it('returns independent top-level state views without deep cloning every call', () => {
+    const parser = new RolloutParser({ captureConversationBodies: false })
+    parser.setFile(fixturePath)
+    const first = parser.parse()
+    const originalModel = first.session?.model
+    if (first.session) {
+      first.session.model = 'mutated-model'
+    }
+    const second = parser.parse()
+    expect(second.session?.model).toBe(originalModel)
+  })
+
   it('parses only appended records after the initial pass', () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-rollout-'))
     temporaryDirectories.push(directory)

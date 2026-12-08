@@ -98,14 +98,13 @@ function expandedLines(ctx: RenderContext): string[] {
 }
 
 function compactLines(ctx: RenderContext): string[] {
-  const rendered = [
-    renderProjectLine(ctx),
-    renderContextLine(ctx),
-    renderUsageLine(ctx),
-    renderPromptCacheLine(ctx),
-    renderEnvironmentLine(ctx),
-    renderSessionLine(ctx),
-  ]
+  const orderIndex = new Map<HudElement, number>(ctx.config.elementOrder.map((element, index) => [element, index]))
+  const byOrder = (left: HudElement, right: HudElement): number => (orderIndex.get(left) ?? Number.MAX_SAFE_INTEGER) - (orderIndex.get(right) ?? Number.MAX_SAFE_INTEGER)
+  const headerElements: HudElement[] = ['project', 'context', 'usage', 'promptCache', 'environment', 'sessionTime']
+  const activityElements: HudElement[] = ['memory', 'tools', 'skills', 'mcp', 'agents', 'todos', 'turns']
+  const rendered = headerElements
+    .sort(byOrder)
+    .map(element => renderElement(ctx, element))
     .filter((line): line is string => Boolean(line))
   const lines: string[] = []
   const overflow: string[] = []
@@ -116,18 +115,15 @@ function compactLines(ctx: RenderContext): string[] {
     overflow.push(...rest.filter(Boolean))
   }
   const combined = lines.join(' │ ')
-  const activity = [
-    renderMemoryLine(ctx),
-    renderToolsLine(ctx),
-    renderSkillsLine(ctx),
-    renderMcpLine(ctx),
-    renderAgentsLine(ctx),
-    renderTodosLine(ctx),
-    renderTurnsLine(ctx),
-    renderImagesLine(ctx),
-  ]
+  const activity = activityElements
+    .sort(byOrder)
+    .map(element => renderElement(ctx, element))
     .filter((line): line is string => Boolean(line))
     .flatMap(line => line.split('\n'))
+  const images = renderImagesLine(ctx)
+  if (images) {
+    activity.push(...images.split('\n').filter(Boolean))
+  }
   return [combined, ...overflow, ...activity].filter(Boolean)
 }
 

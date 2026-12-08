@@ -1,12 +1,11 @@
 import type { SessionSource } from '../types/rollout.js'
 // @env node
-import { Buffer } from 'node:buffer'
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import { getCodexHome } from '../config/paths.js'
+import { readFirstLine } from './jsonl-tail.js'
 
-const MAX_SESSION_META_BYTES = 4 * 1024 * 1024
 const DEFAULT_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000
 
 export interface SessionCandidate {
@@ -43,35 +42,6 @@ function realPath(value: string): string {
 function normalizedPath(value: string): string {
   const resolved = realPath(value)
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved
-}
-
-function readFirstLine(filePath: string): string | null {
-  const descriptor = fs.openSync(filePath, 'r')
-  try {
-    const chunks: Buffer[] = []
-    let total = 0
-    let position = 0
-    while (total < MAX_SESSION_META_BYTES) {
-      const buffer = Buffer.allocUnsafe(Math.min(64 * 1024, MAX_SESSION_META_BYTES - total))
-      const bytesRead = fs.readSync(descriptor, buffer, 0, buffer.length, position)
-      if (bytesRead === 0) {
-        break
-      }
-      const chunk = buffer.subarray(0, bytesRead)
-      const newline = chunk.indexOf(10)
-      if (newline >= 0) {
-        chunks.push(chunk.subarray(0, newline))
-        return Buffer.concat(chunks).toString('utf8').replace(/\r$/, '')
-      }
-      chunks.push(chunk)
-      total += bytesRead
-      position += bytesRead
-    }
-    return chunks.length > 0 ? Buffer.concat(chunks).toString('utf8') : null
-  }
-  finally {
-    fs.closeSync(descriptor)
-  }
 }
 
 function collectRolloutPaths(directory: string, output: string[]): void {
@@ -119,7 +89,44 @@ function threadSpawnMetadata(source: unknown): Record<string, unknown> | null {
 }
 
 const candidateCache = new Map<string, { mtimeMs: number, size: number, candidate: SessionCandidate | null }>()
+const pathListCache = new Map<string, { at: number, signature: number, paths: string[] }>()
 const MAX_CANDIDATE_CACHE_ENTRIES = 2_048
+const SESSION_PATH_CACHE_MS = 5_000
+
+function sessionDirectorySignature(codexHome: string): number {
+  const sessionsDirectory = path.join(codexHome, 'sessions')
+  let signature = 0
+  const visit = (directory: string): void => {
+    let entries: fs.Dirent[]
+    try {
+      entries = fs.readdirSync(directory, { withFileTypes: true })
+    }
+    catch {
+      return
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) {
+        continue
+      }
+      const child = path.join(directory, entry.name)
+      try {
+        signature = Math.max(signature, fs.statSync(child).mtimeMs)
+      }
+      catch {
+        // A concurrently removed date directory cannot invalidate the cache.
+      }
+      visit(child)
+    }
+  }
+  try {
+    signature = fs.statSync(sessionsDirectory).mtimeMs
+  }
+  catch {
+    return 0
+  }
+  visit(sessionsDirectory)
+  return signature
+}
 
 export function readSessionCandidate(filePath: string): SessionCandidate | null {
   try {
@@ -186,10 +193,32 @@ export function readSessionCandidate(filePath: string): SessionCandidate | null 
   }
 }
 
-export function listSessionCandidates(codexHome = getCodexHome()): SessionCandidate[] {
+function listRolloutPaths(codexHome: string, fresh: boolean): string[] {
+  const key = path.resolve(codexHome)
+  let signature = 0
+  if (!fresh) {
+    const cached = pathListCache.get(key)
+    signature = sessionDirectorySignature(codexHome)
+    if (cached && Date.now() - cached.at < SESSION_PATH_CACHE_MS && cached.signature === signature) {
+      return cached.paths
+    }
+  }
   const paths: string[] = []
   collectRolloutPaths(path.join(codexHome, 'sessions'), paths)
-  return paths.flatMap((filePath) => {
+  if (!fresh) {
+    pathListCache.set(key, { at: Date.now(), signature, paths })
+    if (pathListCache.size > 32) {
+      pathListCache.delete(pathListCache.keys().next().value!)
+    }
+  }
+  return paths
+}
+
+export function listSessionCandidates(
+  codexHome = getCodexHome(),
+  options: { fresh?: boolean } = {},
+): SessionCandidate[] {
+  return listRolloutPaths(codexHome, options.fresh === true).flatMap((filePath) => {
     const candidate = readSessionCandidate(filePath)
     return candidate ? [candidate] : []
   })

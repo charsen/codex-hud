@@ -314,6 +314,9 @@ describe('session endpoint resolution', () => {
     fs.writeFileSync(path.join(codexHome, 'state.sqlite'), '')
     fs.mkdirSync(path.join(codexHome, 'state_10.sqlite'))
     expect(findCodexStateDatabase(codexHome)).toBe(path.join(codexHome, 'state_9.sqlite'))
+
+    fs.writeFileSync(path.join(codexHome, 'state_11.sqlite'), '')
+    expect(findCodexStateDatabase(codexHome)).toBe(path.join(codexHome, 'state_11.sqlite'))
   })
 
   it('resolves a Codex process that has not created a session yet', () => {

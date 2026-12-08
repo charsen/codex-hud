@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import type { Buffer } from 'node:buffer'
+import type { ConversationTurn, SessionImage } from './types/state.js'
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 // @env node
@@ -119,7 +120,12 @@ function parseOptions(args: string[]): RenderCliOptions {
 export async function runRenderCli(args = process.argv.slice(2)): Promise<void> {
   const options = parseOptions(args)
   let loaded = loadConfig()
-  const parser = new RolloutParser({ captureConversationBodies: false })
+  const parser = new RolloutParser({
+    captureConversationBodies: false,
+    // A live HUD only needs the current/recent tail of a huge rollout; the
+    // navigator still reparses with full conversation capture when opened.
+    maxInitialHistoryBytes: 8 * 1024 * 1024,
+  })
   const navigator = createNavigatorState()
   const imageViewer = createImageViewerState()
   let currentSessionPath = options.sessionPath
@@ -135,8 +141,8 @@ export async function runRenderCli(args = process.argv.slice(2)): Promise<void> 
   let cmuxManualHeight = false
   let cmuxResizePending = false
   let cmuxSelfFraction: number | null = null
-  let latestTurns = parser.getState().conversationTurns
-  let latestImages = parser.getState().images
+  let latestTurns: ConversationTurn[] = []
+  let latestImages: SessionImage[] = []
   let latestSessionId: string | null = null
   let codexPid: number | null = null
   const paneId = process.env.TMUX_PANE ?? null
