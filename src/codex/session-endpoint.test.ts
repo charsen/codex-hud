@@ -367,6 +367,49 @@ describe('session endpoint resolution', () => {
     )).toEqual({ sessionId: 'thread-mine', rolloutPath: mine })
   })
 
+  it('uses a unique thread created after launch when logs omit thread ids', () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-project-'))
+    directories.push(cwd)
+    const mine = path.join(cwd, 'rollout-mine.jsonl')
+    fs.writeFileSync(mine, '')
+    const codexHome = codexHomeWithLogs([
+      { ts: 2_000, processUuid: `pid:${process.pid}:tui`, threadId: null, target: 'codex_tui::app', body: '' },
+    ])
+    addStateThreads(codexHome, [
+      { id: 'thread-mine', rolloutPath: mine, cwd, createdAtMs: 1_010_000 },
+    ])
+    expect(resolveProcessSession(
+      process.pid,
+      cwd,
+      new Date(1_000_000),
+      { CODEX_HOME: codexHome },
+      1_020_000,
+    )).toEqual({ sessionId: 'thread-mine', rolloutPath: mine })
+  })
+
+  it('does not guess when several new threads match the launch window', () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-project-'))
+    directories.push(cwd)
+    const first = path.join(cwd, 'rollout-first.jsonl')
+    const second = path.join(cwd, 'rollout-second.jsonl')
+    fs.writeFileSync(first, '')
+    fs.writeFileSync(second, '')
+    const codexHome = codexHomeWithLogs([
+      { ts: 2_000, processUuid: `pid:${process.pid}:tui`, threadId: null, target: 'codex_tui::app', body: '' },
+    ])
+    addStateThreads(codexHome, [
+      { id: 'thread-first', rolloutPath: first, cwd, createdAtMs: 1_010_000 },
+      { id: 'thread-second', rolloutPath: second, cwd, createdAtMs: 1_020_000 },
+    ])
+    expect(resolveProcessSession(
+      process.pid,
+      cwd,
+      new Date(1_000_000),
+      { CODEX_HOME: codexHome },
+      1_030_000,
+    )).toBeNull()
+  })
+
   it('does not borrow another process session from the same cwd', () => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-project-'))
     directories.push(cwd)
