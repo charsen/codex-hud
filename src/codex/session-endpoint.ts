@@ -338,6 +338,23 @@ function shellSql(value: string): string {
   return value.replaceAll('\'', '\'\'')
 }
 
+function uniqueThreadSession(rows: string[]): ProcessSession | null {
+  const matched = rows.filter(row => row.includes('|'))
+  // A shared server may own multiple roots. Require explicit binding rather
+  // than choosing the oldest thread and attaching an unrelated conversation.
+  if (matched.length !== 1) {
+    return null
+  }
+  const row = matched[0]!
+  const separator = row.indexOf('|')
+  const sessionId = row.slice(0, separator)
+  const rolloutPath = row.slice(separator + 1)
+  if (SESSION_ID_PATTERN.test(sessionId) && fs.existsSync(rolloutPath)) {
+    return { sessionId, rolloutPath }
+  }
+  return null
+}
+
 /**
  * Resolve a session from the Codex process that owns it. This is needed before
  * a HUD binding has a rollout path: selecting by cwd at that point can borrow a
@@ -378,14 +395,29 @@ export function resolveProcessSession(
     `   AND (${ranges})`,
     ' ORDER BY ts ASC, id ASC;',
   ].join('\n'), PROCESS_SESSION_QUERY_TIMEOUT_MS).filter(id => SESSION_ID_PATTERN.test(id.trim()))
-  if (ids.length === 0) {
-    return remember(null)
-  }
-  const candidates = ids.map(id => `'${shellSql(id.trim())}'`).join(',')
   const stateDatabase = findCodexStateDatabase(getCodexHome(env))
   if (!stateDatabase) {
     return remember(null)
   }
+  if (ids.length === 0) {
+    // Newer Codex builds often log TUI events without thread_id, so the log
+    // bridge cannot name the thread. A fresh thread created in this exact cwd
+    // shortly after launch is still a safe, unique fallback; require one match.
+    const sinceMs = since.getTime()
+    const launchedRows = query(stateDatabase, [
+      'SELECT id || \'|\' || rollout_path',
+      '  FROM threads',
+      ` WHERE cwd = '${shellSql(path.resolve(cwd))}'`,
+      `   AND created_at_ms >= ${sinceMs - 5_000}`,
+      `   AND created_at_ms <= ${sinceMs + 10 * 60_000}`,
+      '   AND (thread_source = \'user\' OR thread_source IS NULL)',
+      '   AND (agent_path IS NULL OR agent_path = \'\')',
+      ' ORDER BY created_at_ms ASC, id ASC',
+      ' LIMIT 2;',
+    ].join('\n'), PROCESS_SESSION_QUERY_TIMEOUT_MS)
+    return remember(uniqueThreadSession(launchedRows))
+  }
+  const candidates = ids.map(id => `'${shellSql(id.trim())}'`).join(',')
   const rows = query(stateDatabase, [
     'SELECT id || \'|\' || rollout_path',
     '  FROM threads',
@@ -396,22 +428,7 @@ export function resolveProcessSession(
     ' ORDER BY created_at_ms ASC, id ASC',
     ' LIMIT 2;',
   ].join('\n'), PROCESS_SESSION_QUERY_TIMEOUT_MS)
-  // A shared server may own multiple roots. Require explicit binding rather
-  // than choosing the oldest thread and attaching an unrelated conversation.
-  if (rows.filter(row => row.includes('|')).length !== 1) {
-    return remember(null)
-  }
-  for (const row of rows) {
-    const separator = row.indexOf('|')
-    if (separator < 0)
-      continue
-    const sessionId = row.slice(0, separator)
-    const rolloutPath = row.slice(separator + 1)
-    if (SESSION_ID_PATTERN.test(sessionId) && fs.existsSync(rolloutPath)) {
-      return remember({ sessionId, rolloutPath })
-    }
-  }
-  return remember(null)
+  return remember(uniqueThreadSession(rows))
 }
 
 /**
