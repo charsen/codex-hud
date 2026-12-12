@@ -1074,14 +1074,27 @@ function processFamily(pid) {
 function shellSql(value) {
 	return value.replaceAll("'", "''");
 }
+function uniqueThreadSession(rows) {
+	const matched = rows.filter((row) => row.includes("|"));
+	if (matched.length !== 1) return null;
+	const row = matched[0];
+	const separator = row.indexOf("|");
+	const sessionId = row.slice(0, separator);
+	const rolloutPath = row.slice(separator + 1);
+	if (SESSION_ID_PATTERN.test(sessionId) && fs.existsSync(rolloutPath)) return {
+		sessionId,
+		rolloutPath
+	};
+	return null;
+}
 /**
 * Resolve a session from the Codex process that owns it. This is needed before
 * a HUD binding has a rollout path: selecting by cwd at that point can borrow a
 * different concurrent session in the same project.
 */
-function resolveProcessSession(codexPid, cwd, since, env = process.env, now = Date.now()) {
+function resolveProcessSession(codexPid, cwd, since, env = process.env, now = Date.now(), canClaim) {
 	if (!Number.isInteger(codexPid) || codexPid <= 0) return null;
-	const cacheKey = `${getCodexHome(env)}:${codexPid}:${cwd}`;
+	const cacheKey = `${getCodexHome(env)}:${codexPid}:${cwd}:${since.getTime()}`;
 	const cached = processSessionCache.get(cacheKey);
 	if (cached && now - cached.at < PROCESS_SESSION_CACHE_MS) return cached.value ? { ...cached.value } : null;
 	const remember = (value) => {
@@ -1095,40 +1108,43 @@ function resolveProcessSession(codexPid, cwd, since, env = process.env, now = Da
 	if (!database) return remember(null);
 	const ranges = processFamily(codexPid).map(processRange).join(" OR ");
 	if (!ranges) return remember(null);
-	const ids = query(database, [
-		"SELECT DISTINCT thread_id",
+	const logRows = query(database, [
+		"SELECT DISTINCT COALESCE(thread_id, '<threadless>')",
 		"  FROM logs",
-		" WHERE thread_id IS NOT NULL",
-		`   AND ts >= ${Math.floor(since.getTime() / 1e3) - 60}`,
+		` WHERE ts >= ${Math.floor(since.getTime() / 1e3) - 60}`,
 		`   AND (${ranges})`,
 		" ORDER BY ts ASC, id ASC;"
-	].join("\n"), PROCESS_SESSION_QUERY_TIMEOUT_MS).filter((id) => SESSION_ID_PATTERN.test(id.trim()));
-	if (ids.length === 0) return remember(null);
-	const candidates = ids.map((id) => `'${shellSql(id.trim())}'`).join(",");
+	].join("\n"), PROCESS_SESSION_QUERY_TIMEOUT_MS);
+	const ids = logRows.filter((id) => SESSION_ID_PATTERN.test(id));
 	const stateDatabase = findCodexStateDatabase(getCodexHome(env));
 	if (!stateDatabase) return remember(null);
-	const rows = query(stateDatabase, [
+	if (ids.length === 0) {
+		if (!logRows.includes("<threadless>") || canClaim && !canClaim()) return remember(null);
+		const sinceMs = since.getTime();
+		const candidate = uniqueThreadSession(query(stateDatabase, [
+			"SELECT id || '|' || rollout_path",
+			"  FROM threads",
+			` WHERE cwd = '${shellSql(path.resolve(cwd))}'`,
+			`   AND created_at_ms >= ${sinceMs}`,
+			`   AND created_at_ms <= ${sinceMs + 10 * 6e4}`,
+			"   AND (thread_source = 'user' OR thread_source IS NULL)",
+			"   AND (agent_path IS NULL OR agent_path = '')",
+			" ORDER BY created_at_ms ASC, id ASC",
+			" LIMIT 2;"
+		].join("\n"), PROCESS_SESSION_QUERY_TIMEOUT_MS));
+		if (!candidate || canClaim && !canClaim(candidate.rolloutPath)) return remember(null);
+		return candidate;
+	}
+	return remember(uniqueThreadSession(query(stateDatabase, [
 		"SELECT id || '|' || rollout_path",
 		"  FROM threads",
-		` WHERE id IN (${candidates})`,
+		` WHERE id IN (${ids.map((id) => `'${shellSql(id.trim())}'`).join(",")})`,
 		`   AND cwd = '${shellSql(path.resolve(cwd))}'`,
 		"   AND (thread_source = 'user' OR thread_source IS NULL)",
 		"   AND (agent_path IS NULL OR agent_path = '')",
 		" ORDER BY created_at_ms ASC, id ASC",
 		" LIMIT 2;"
-	].join("\n"), PROCESS_SESSION_QUERY_TIMEOUT_MS);
-	if (rows.filter((row) => row.includes("|")).length !== 1) return remember(null);
-	for (const row of rows) {
-		const separator = row.indexOf("|");
-		if (separator < 0) continue;
-		const sessionId = row.slice(0, separator);
-		const rolloutPath = row.slice(separator + 1);
-		if (SESSION_ID_PATTERN.test(sessionId) && fs.existsSync(rolloutPath)) return remember({
-			sessionId,
-			rolloutPath
-		});
-	}
-	return remember(null);
+	].join("\n"), PROCESS_SESSION_QUERY_TIMEOUT_MS)));
 }
 /**
 * The endpoint of a Codex process that has not created a session yet. Codex
@@ -7197,4 +7213,4 @@ function buildHudState(cwd, rollout, sessionStart, config, now = /* @__PURE__ */
 
 //#endregion
 export { getConfigPath as $, RolloutParser as A, evaluateUsageTrust as B, readSessionBinding as C, waitForRootSessionById as D, waitForNewRootSession as E, readConfiguredExternalUsage as F, hasTrustedOpenAiAuth as G, findExecutable as H, resolveUsageData as I, isOfficialOpenAIEndpoint as J, findCodexLogDatabase as K, readCachedAccountUsage as L, persistRolloutRateLimits as M, readLatestLoggedRateLimits as N, writeSessionBinding as O, readCachedConfiguredExternalUsage as P, getCodexHome as Q, refreshAccountUsage as R, findRootSessionById as S, snapshotRootSessions as T, shellCommand as U, HUD_VERSION as V, shellQuote as W, resolveProcessSession as X, resolveProcessEndpoint as Y, resolveSessionEndpoint as Z, DEFAULT_GENERAL_EXTERNAL_USAGE_QUERY as _, resizeCmuxPane as a, createSessionBindingPath as b, renderHud as c, sliceAnsi as d, getHudStateDirectory as et, loadConfig as f, DEFAULT_CONFIG as g, rawConfigVersion as h, readCmuxPaneGeometry as i, inspectLoggedRateLimitTargets as j, findActiveSession as k, truncateAnsi as l, applyConfigMigrations as m, desiredPaneHeight as n, resizeHudPane as o, reloadConfig as p, inspectCodexLogSchema as q, hudRenderHeight as r, settleCmuxPaneHeight as s, buildHudState as t, getLegacyStateDirectory as tt, visibleWidth as u, LATE_DISCOVERY_GRACE_MS as v, sessionClaimGuard as w, findLateRootSession as x, acquireSessionDiscoveryLock as y, selectAccountUsage as z };
-//# sourceMappingURL=state-kzQa0hAZ.mjs.map
+//# sourceMappingURL=state-DkACdgED.mjs.map

@@ -387,6 +387,25 @@ describe('session endpoint resolution', () => {
     )).toEqual({ sessionId: 'thread-mine', rolloutPath: mine })
   })
 
+  it('rechecks ownership and refuses fallback for resume or absent process evidence', () => {
+    const home = codexHomeWithLogs([
+      { ts: 2_000, processUuid: 'pid:51001:tui', threadId: null, target: 'codex_tui::app', body: '' },
+    ])
+    const rolloutPath = path.join(home, 'rollout-window.jsonl')
+    fs.writeFileSync(rolloutPath, '')
+    addStateThreads(home, [{ id: 'thread-window', rolloutPath, cwd: home, createdAtMs: 1_001_000 }])
+    processSnapshot.stdout = ''
+    const resolve = (pid: number, guard: (candidate?: string) => boolean, since = 1_000_000) =>
+      resolveProcessSession(pid, home, new Date(since), { CODEX_HOME: home }, 1_005_000, guard)
+
+    expect(resolve(51001, () => true)?.rolloutPath).toBe(rolloutPath)
+    expect(resolve(51001, candidate => candidate !== rolloutPath)).toBeNull()
+    clearEndpointCaches()
+    expect(resolve(51001, () => false)).toBeNull()
+    expect(resolve(51002, () => true)).toBeNull()
+    expect(resolve(51001, () => true, 1_002_000)).toBeNull()
+  })
+
   it('does not guess when several new threads match the launch window', () => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-project-'))
     directories.push(cwd)

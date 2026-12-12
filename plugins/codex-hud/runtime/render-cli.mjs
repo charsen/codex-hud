@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { A as RolloutParser, B as evaluateUsageTrust, C as readSessionBinding, F as readConfiguredExternalUsage, G as hasTrustedOpenAiAuth, J as isOfficialOpenAIEndpoint, L as readCachedAccountUsage, M as persistRolloutRateLimits, N as readLatestLoggedRateLimits, O as writeSessionBinding, P as readCachedConfiguredExternalUsage, R as refreshAccountUsage, V as HUD_VERSION, X as resolveProcessSession, Y as resolveProcessEndpoint, Z as resolveSessionEndpoint, a as resizeCmuxPane, c as renderHud, d as sliceAnsi, f as loadConfig, i as readCmuxPaneGeometry, k as findActiveSession, l as truncateAnsi, n as desiredPaneHeight, o as resizeHudPane, p as reloadConfig, r as hudRenderHeight, s as settleCmuxPaneHeight, t as buildHudState, u as visibleWidth } from "./state-kzQa0hAZ.mjs";
+import { A as RolloutParser, B as evaluateUsageTrust, C as readSessionBinding, F as readConfiguredExternalUsage, G as hasTrustedOpenAiAuth, J as isOfficialOpenAIEndpoint, L as readCachedAccountUsage, M as persistRolloutRateLimits, N as readLatestLoggedRateLimits, O as writeSessionBinding, P as readCachedConfiguredExternalUsage, R as refreshAccountUsage, V as HUD_VERSION, X as resolveProcessSession, Y as resolveProcessEndpoint, Z as resolveSessionEndpoint, a as resizeCmuxPane, c as renderHud, d as sliceAnsi, f as loadConfig, i as readCmuxPaneGeometry, k as findActiveSession, l as truncateAnsi, n as desiredPaneHeight, o as resizeHudPane, p as reloadConfig, r as hudRenderHeight, s as settleCmuxPaneHeight, t as buildHudState, u as visibleWidth, w as sessionClaimGuard } from "./state-DkACdgED.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -478,6 +478,7 @@ async function runRenderCli(args = process.argv.slice(2)) {
 	});
 	const navigator = createNavigatorState();
 	const imageViewer = createImageViewerState();
+	const canClaim = options.sessionBindingPath && !options.allowModifiedSession ? sessionClaimGuard(options.cwd, options.sessionBindingPath) : () => false;
 	let currentSessionPath = options.sessionPath;
 	let lastDiscoveryAt = 0;
 	let sessionWatcher = null;
@@ -523,8 +524,8 @@ async function runRenderCli(args = process.argv.slice(2)) {
 			codexPid = binding?.codexPid ?? codexPid;
 			let bound = binding?.rolloutPath ?? null;
 			if (!bound && !currentSessionPath && options.sessionBindingPath && codexPid) {
-				const processSession = resolveProcessSession(codexPid, options.cwd, options.launchedAfter ?? startedAt);
-				if (processSession) {
+				const processSession = resolveProcessSession(codexPid, options.cwd, options.launchedAfter ?? startedAt, process.env, nowMs, canClaim);
+				if (processSession && !readSessionBinding(options.sessionBindingPath).rolloutPath) {
 					bound = processSession.rolloutPath;
 					writeSessionBinding(options.sessionBindingPath, bound, codexPid);
 				}

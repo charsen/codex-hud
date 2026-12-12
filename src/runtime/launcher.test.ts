@@ -13,7 +13,7 @@ import {
   runCodexChild,
   waitForTmuxClient,
 } from './launcher.js'
-import { readSessionBinding } from './session-binding.js'
+import { readSessionBinding, writeSessionBinding } from './session-binding.js'
 
 const directories: string[] = []
 const originalEnv = { ...process.env }
@@ -321,6 +321,35 @@ describe('non-interfering launcher', () => {
       expect(await child).toBe(17)
     }
     expect(readSessionBinding(bindingPath).rolloutPath).toBeNull()
+  }, 10_000)
+
+  it('preserves a manual binding when a neighboring rollout appears during discovery', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-manual-bind-'))
+    directories.push(root)
+    const sessions = path.join(root, 'sessions')
+    fs.mkdirSync(sessions)
+    const binding = path.join(root, 'binding.json')
+    const manual = path.join(sessions, 'rollout-manual.jsonl')
+    const metadata = (id: string) => JSON.stringify({
+      type: 'session_meta',
+      payload: { cwd: root, id, timestamp: new Date().toISOString() },
+    })
+    fs.writeFileSync(manual, metadata('manual'))
+    const { codex, finish } = controlledChild(root, '')
+    process.env.CODEX_HOME = root
+    process.env.CODEX_HUD_CODEX_BIN = codex
+    const child = runCodexChild([], null, false, root, binding)
+    try {
+      await waitFor(() => Boolean(readSessionBinding(binding).codexPid), 5_000)
+      writeSessionBinding(binding, manual, readSessionBinding(binding).codexPid)
+      fs.writeFileSync(path.join(sessions, 'rollout-other.jsonl'), metadata('other'))
+      await waitFor(() => fs.readdirSync(path.join(root, 'codex-hud', 'bindings', 'locks')).length === 0, 5_000)
+      expect(readSessionBinding(binding).rolloutPath).toBe(manual)
+    }
+    finally {
+      finish()
+      expect(await child).toBe(17)
+    }
   }, 10_000)
 
   it('binds a delayed app-server rollout before the child exits', async () => {

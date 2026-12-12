@@ -22,6 +22,7 @@ import {
   findLateRootSession,
   findRootSessionById,
   LATE_DISCOVERY_GRACE_MS,
+  readSessionBinding,
   sessionClaimGuard,
   snapshotRootSessions,
   waitForNewRootSession,
@@ -414,9 +415,12 @@ export async function runCodexChild(
           canClaim,
         )
       }
-      if (rolloutPath) {
+      // The renderer or an explicit bind may have resolved the window first.
+      const bound = readSessionBinding(bindingPath).rolloutPath
+      if (bound)
+        rolloutPath = bound
+      else if (rolloutPath)
         writeSessionBinding(bindingPath, rolloutPath, child.pid)
-      }
     }
     finally {
       discoveryEndedAt = Date.now()
@@ -439,6 +443,8 @@ export async function runCodexChild(
         { after: childStartedAt, before: discoveryEndedAt },
         canClaim,
       )
+      if (readSessionBinding(bindingPath).rolloutPath)
+        break
       if (!rolloutPath && !childExited && Date.now() >= discoveryEndedAt + LATE_DISCOVERY_GRACE_MS) {
         const late = findLateRootSession(cwd, snapshot, codexHome, {
           after: childStartedAt,

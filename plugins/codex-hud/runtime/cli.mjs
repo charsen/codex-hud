@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { $ as getConfigPath, A as RolloutParser, B as evaluateUsageTrust, C as readSessionBinding, D as waitForRootSessionById, E as waitForNewRootSession, F as readConfiguredExternalUsage, G as hasTrustedOpenAiAuth, H as findExecutable, I as resolveUsageData, J as isOfficialOpenAIEndpoint, K as findCodexLogDatabase, M as persistRolloutRateLimits, N as readLatestLoggedRateLimits, O as writeSessionBinding, Q as getCodexHome, R as refreshAccountUsage, S as findRootSessionById, T as snapshotRootSessions, U as shellCommand, V as HUD_VERSION, W as shellQuote, Z as resolveSessionEndpoint, _ as DEFAULT_GENERAL_EXTERNAL_USAGE_QUERY, b as createSessionBindingPath, c as renderHud, et as getHudStateDirectory, f as loadConfig, g as DEFAULT_CONFIG, h as rawConfigVersion, j as inspectLoggedRateLimitTargets, k as findActiveSession, m as applyConfigMigrations, q as inspectCodexLogSchema, t as buildHudState, tt as getLegacyStateDirectory, v as LATE_DISCOVERY_GRACE_MS, w as sessionClaimGuard, x as findLateRootSession, y as acquireSessionDiscoveryLock, z as selectAccountUsage } from "./state-kzQa0hAZ.mjs";
+import { $ as getConfigPath, A as RolloutParser, B as evaluateUsageTrust, C as readSessionBinding, D as waitForRootSessionById, E as waitForNewRootSession, F as readConfiguredExternalUsage, G as hasTrustedOpenAiAuth, H as findExecutable, I as resolveUsageData, J as isOfficialOpenAIEndpoint, K as findCodexLogDatabase, M as persistRolloutRateLimits, N as readLatestLoggedRateLimits, O as writeSessionBinding, Q as getCodexHome, R as refreshAccountUsage, S as findRootSessionById, T as snapshotRootSessions, U as shellCommand, V as HUD_VERSION, W as shellQuote, Z as resolveSessionEndpoint, _ as DEFAULT_GENERAL_EXTERNAL_USAGE_QUERY, b as createSessionBindingPath, c as renderHud, et as getHudStateDirectory, f as loadConfig, g as DEFAULT_CONFIG, h as rawConfigVersion, j as inspectLoggedRateLimitTargets, k as findActiveSession, m as applyConfigMigrations, q as inspectCodexLogSchema, t as buildHudState, tt as getLegacyStateDirectory, v as LATE_DISCOVERY_GRACE_MS, w as sessionClaimGuard, x as findLateRootSession, y as acquireSessionDiscoveryLock, z as selectAccountUsage } from "./state-DkACdgED.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import process$1, { stdin, stdout } from "node:process";
@@ -3000,7 +3000,9 @@ async function runCodexChild(args, sessionName, waitForClient = false, cwd = pro
 				after: childStartedAt,
 				before: Number.POSITIVE_INFINITY
 			}, canClaim);
-			if (rolloutPath) writeSessionBinding(bindingPath, rolloutPath, child.pid);
+			const bound = readSessionBinding(bindingPath).rolloutPath;
+			if (bound) rolloutPath = bound;
+			else if (rolloutPath) writeSessionBinding(bindingPath, rolloutPath, child.pid);
 		} finally {
 			discoveryEndedAt = Date.now();
 			release();
@@ -3011,6 +3013,7 @@ async function runCodexChild(args, sessionName, waitForClient = false, cwd = pro
 				after: childStartedAt,
 				before: discoveryEndedAt
 			}, canClaim);
+			if (readSessionBinding(bindingPath).rolloutPath) break;
 			if (!rolloutPath && !childExited && Date.now() >= discoveryEndedAt + 2e4) {
 				const late = findLateRootSession(cwd, snapshot, codexHome, {
 					after: childStartedAt,

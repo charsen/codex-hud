@@ -366,11 +366,12 @@ export function resolveProcessSession(
   since: Date,
   env: NodeJS.ProcessEnv = process.env,
   now = Date.now(),
+  canClaim?: (rolloutPath?: string) => boolean,
 ): ProcessSession | null {
   if (!Number.isInteger(codexPid) || codexPid <= 0) {
     return null
   }
-  const cacheKey = `${getCodexHome(env)}:${codexPid}:${cwd}`
+  const cacheKey = `${getCodexHome(env)}:${codexPid}:${cwd}:${since.getTime()}`
   const cached = processSessionCache.get(cacheKey)
   if (cached && now - cached.at < PROCESS_SESSION_CACHE_MS) {
     return cached.value ? { ...cached.value } : null
@@ -387,35 +388,41 @@ export function resolveProcessSession(
   if (!ranges) {
     return remember(null)
   }
-  const ids = query(database, [
-    'SELECT DISTINCT thread_id',
+  // Distinguish threadless process logs from a failed lookup or unrelated PID.
+  const logRows = query(database, [
+    'SELECT DISTINCT COALESCE(thread_id, \'<threadless>\')',
     '  FROM logs',
-    ' WHERE thread_id IS NOT NULL',
-    `   AND ts >= ${Math.floor(since.getTime() / 1_000) - 60}`,
+    ` WHERE ts >= ${Math.floor(since.getTime() / 1_000) - 60}`,
     `   AND (${ranges})`,
     ' ORDER BY ts ASC, id ASC;',
-  ].join('\n'), PROCESS_SESSION_QUERY_TIMEOUT_MS).filter(id => SESSION_ID_PATTERN.test(id.trim()))
+  ].join('\n'), PROCESS_SESSION_QUERY_TIMEOUT_MS)
+  const ids = logRows.filter(id => SESSION_ID_PATTERN.test(id))
   const stateDatabase = findCodexStateDatabase(getCodexHome(env))
   if (!stateDatabase) {
     return remember(null)
   }
   if (ids.length === 0) {
-    // Newer Codex builds often log TUI events without thread_id, so the log
-    // bridge cannot name the thread. A fresh thread created in this exact cwd
-    // shortly after launch is still a safe, unique fallback; require one match.
+    // Only a confirmed threadless TUI may use the launch window. Observe
+    // overlapping launches even before the first rollout appears.
+    if (!logRows.includes('<threadless>') || (canClaim && !canClaim()))
+      return remember(null)
     const sinceMs = since.getTime()
     const launchedRows = query(stateDatabase, [
       'SELECT id || \'|\' || rollout_path',
       '  FROM threads',
       ` WHERE cwd = '${shellSql(path.resolve(cwd))}'`,
-      `   AND created_at_ms >= ${sinceMs - 5_000}`,
+      `   AND created_at_ms >= ${sinceMs}`,
       `   AND created_at_ms <= ${sinceMs + 10 * 60_000}`,
       '   AND (thread_source = \'user\' OR thread_source IS NULL)',
       '   AND (agent_path IS NULL OR agent_path = \'\')',
       ' ORDER BY created_at_ms ASC, id ASC',
       ' LIMIT 2;',
     ].join('\n'), PROCESS_SESSION_QUERY_TIMEOUT_MS)
-    return remember(uniqueThreadSession(launchedRows))
+    const candidate = uniqueThreadSession(launchedRows)
+    // A positive guess must not outlive the ownership check in the cache.
+    if (!candidate || (canClaim && !canClaim(candidate.rolloutPath)))
+      return remember(null)
+    return candidate
   }
   const candidates = ids.map(id => `'${shellSql(id.trim())}'`).join(',')
   const rows = query(stateDatabase, [
