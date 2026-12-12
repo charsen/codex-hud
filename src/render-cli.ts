@@ -43,7 +43,7 @@ import {
   resizeHudPane,
   settleCmuxPaneHeight,
 } from './runtime/pane-size.js'
-import { readSessionBinding, writeSessionBinding } from './runtime/session-binding.js'
+import { readSessionBinding, sessionClaimGuard, writeSessionBinding } from './runtime/session-binding.js'
 import { buildHudState } from './runtime/state.js'
 
 interface RenderCliOptions {
@@ -128,6 +128,10 @@ export async function runRenderCli(args = process.argv.slice(2)): Promise<void> 
   })
   const navigator = createNavigatorState()
   const imageViewer = createImageViewerState()
+  // Resume must wait for the requested thread, never a new neighbor.
+  const canClaim = options.sessionBindingPath && !options.allowModifiedSession
+    ? sessionClaimGuard(options.cwd, options.sessionBindingPath)
+    : () => false
   let currentSessionPath = options.sessionPath
   let lastDiscoveryAt = 0
   let sessionWatcher: fs.FSWatcher | null = null
@@ -184,8 +188,12 @@ export async function runRenderCli(args = process.argv.slice(2)): Promise<void> 
           codexPid,
           options.cwd,
           options.launchedAfter ?? startedAt,
+          process.env,
+          nowMs,
+          canClaim,
         )
-        if (processSession) {
+        // Discovery runs subprocesses. A manual bind can win during that time.
+        if (processSession && !readSessionBinding(options.sessionBindingPath).rolloutPath) {
           bound = processSession.rolloutPath
           writeSessionBinding(options.sessionBindingPath, bound, codexPid)
         }
