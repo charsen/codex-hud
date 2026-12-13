@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+## 0.11.0 - 2026-12-13
+
+### Fixed
+
+- Keep the signed-in ChatGPT account's weekly quota visible through unrelated configuration changes and slow or failed refreshes. Failed reads retain the last successful observation and its timestamp.
+- Check Codex process identity before displaying a bound conversation. Recover a missing or moved rollout by its confirmed root ID and explain when a window's session ownership is unclear.
+- Refresh verified tmux HUD panes in place during installation, including panes on private sockets. Retire expired bindings and inactive sockets while keeping live Codex sessions open.
+- Report each running HUD window's binding, build, quota and failure reason in `doctor`, and check the shared code in the installed runtime.
+
+---
+
+### 修复
+
+- 无关配置变更或额度查询缓慢、失败时，继续显示已登录 ChatGPT 账号的周额度。查询失败时保留最近一次成功观测及其时间。
+- 展示会话前核实 Codex 进程身份。会话文件缺失或移位时按已确认的主线程 ID 恢复，归属不明确时在窗口中提示。
+- 安装时就地刷新已核实的 tmux HUD 窗格，包括独立 socket 上的窗格。清理失效绑定和停用 socket，保留运行中的 Codex 会话。
+- `doctor` 逐窗报告绑定、实际构建、额度和异常原因，并校验安装运行时的共享代码。
+
 ## 0.10.13 - 2026-12-08
 
 ### Fixed

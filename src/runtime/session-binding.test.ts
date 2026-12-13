@@ -1,17 +1,19 @@
+import type { LiveProcess } from './process-identity.js'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  createLiveBindingResolver,
   createSessionBindingPath,
   findLateRootSession,
   findNewRootSession,
   findRootSessionById,
+  normalizedPath,
   readSessionBinding,
   sessionClaimGuard,
   snapshotRootSessions,
   waitForNewRootSession,
-  waitForRootSessionById,
   writeSessionBinding,
 } from './session-binding.js'
 
@@ -55,14 +57,14 @@ describe('managed session binding', () => {
     const cwd = path.join(home, 'project')
     const env = { CODEX_HOME: home }
     const own = createSessionBindingPath(cwd, env)
-    writeSessionBinding(own, null, process.pid)
+    writeSessionBinding(own, { rolloutPath: null, codexPid: process.pid })
     const guard = sessionClaimGuard(cwd, own, env)
     expect(guard()).toBe(true)
     const otherProject = createSessionBindingPath(path.join(home, 'other'), env)
-    writeSessionBinding(otherProject, null, process.pid)
+    writeSessionBinding(otherProject, { rolloutPath: null, codexPid: process.pid })
     expect(guard()).toBe(true)
     const other = createSessionBindingPath(cwd, env)
-    writeSessionBinding(other, null, process.pid)
+    writeSessionBinding(other, { rolloutPath: null, codexPid: process.pid })
     expect(guard()).toBe(false)
     fs.rmSync(other)
     expect(guard()).toBe(false)
@@ -79,8 +81,8 @@ describe('managed session binding', () => {
     const own = createSessionBindingPath(cwd, env)
     const other = createSessionBindingPath(cwd, env)
     const rollout = writeSession(home, 'claimed', cwd, '2026-07-17T01:00:11Z')
-    writeSessionBinding(own, null, process.pid)
-    writeSessionBinding(other, rollout, process.pid)
+    writeSessionBinding(own, { rolloutPath: null, codexPid: process.pid })
+    writeSessionBinding(other, { rolloutPath: rollout, codexPid: process.pid })
     const guard = sessionClaimGuard(cwd, own, env)
     expect(guard()).toBe(true)
     expect(guard(rollout)).toBe(false)
@@ -113,7 +115,7 @@ describe('managed session binding', () => {
     expect(findNewRootSession(cwd, snapshot, codexHome)?.path).toBe(created)
   })
 
-  it('finds only the requested root ID in the launch project', async () => {
+  it('finds only the requested root ID in the launch project', () => {
     const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-binding-id-'))
     directories.push(codexHome)
     const cwd = path.join(codexHome, 'project')
@@ -126,10 +128,6 @@ describe('managed session binding', () => {
     data.payload.source = { subagent: { thread_spawn: {} } }
     fs.writeFileSync(target, `${JSON.stringify(data)}\n`)
     expect(findRootSessionById(cwd, 'target', codexHome)).toBeNull()
-    const controller = new AbortController()
-    const waiting = waitForRootSessionById(cwd, 'missing', codexHome, controller.signal)
-    controller.abort()
-    expect(await waiting).toBeNull()
   })
 
   it('does not bind a session launched from a nested or sibling directory', () => {
@@ -179,7 +177,7 @@ describe('managed session binding', () => {
     const rolloutPath = path.join(directory, 'rollout.jsonl')
     fs.writeFileSync(rolloutPath, '')
 
-    writeSessionBinding(bindingPath, rolloutPath)
+    writeSessionBinding(bindingPath, { rolloutPath, codexPid: null })
 
     expect(readSessionBinding(bindingPath)).toEqual({ rolloutPath, codexPid: null })
   })
@@ -207,9 +205,42 @@ describe('managed session binding', () => {
     const bindingPath = path.join(directory, 'binding.json')
 
     // Codex writes no rollout until the first message; the pid is all there is.
-    writeSessionBinding(bindingPath, null, 4242)
+    writeSessionBinding(bindingPath, { rolloutPath: null, codexPid: 4242 })
 
     expect(readSessionBinding(bindingPath)).toEqual({ rolloutPath: null, codexPid: 4242 })
+  })
+
+  it('recovers the same root after its rollout moves and rejects a replacement process', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-recover-id-'))
+    directories.push(home)
+    const cwd = normalizedPath(home)
+    const env = { CODEX_HOME: home }
+    const file = createSessionBindingPath(cwd, env)
+    const now = Date.now()
+    const timestamp = new Date(now).toISOString()
+    const firstPath = writeSession(home, 'ours', cwd, timestamp)
+    writeSession(home, 'neighbor', cwd, timestamp)
+    const owner: LiveProcess = { pid: 1500, parentPid: 1, startedAt: now, birth: String(now), command: '/test/node' }
+    const codex: LiveProcess = { pid: 1600, parentPid: owner.pid, startedAt: now, birth: String(now), command: '/test/codex' }
+    const table = new Map([[owner.pid, owner], [codex.pid, codex]])
+    writeSessionBinding(file, {
+      cwd,
+      codexPid: codex.pid,
+      owner,
+      codex,
+      rolloutPath: firstPath,
+      thread: { id: 'ours', confirmedAt: now, source: 'manual' },
+    })
+    const resolve = createLiveBindingResolver(file, cwd, env)
+    expect(resolve({ table }).rolloutPath).toBe(firstPath)
+    fs.unlinkSync(firstPath)
+    expect(resolve({ table, write: true })).toMatchObject({ reason: 'rollout-missing', rolloutPath: null })
+    expect(readSessionBinding(file)?.thread?.id).toBe('ours')
+    const restored = path.join(path.dirname(firstPath), 'rollout-restored.jsonl')
+    fs.renameSync(writeSession(home, 'ours', cwd, timestamp), restored)
+    expect(resolve({ table, write: true })).toMatchObject({ reason: 'bound', rolloutPath: restored })
+    table.set(codex.pid, { ...codex, birth: String(now + 10_000) })
+    expect(resolve({ table })).toMatchObject({ reason: 'process-replaced', rolloutPath: null })
   })
 
   it('stops rollout discovery when the launch is aborted', async () => {

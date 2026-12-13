@@ -1,9 +1,11 @@
 // @env node
+import type { LiveProcess } from '../runtime/process-identity.js'
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import { getCodexHome, getHudStateDirectory } from '../config/paths.js'
+import { isSameProcess, readProcessTable } from '../runtime/process-identity.js'
 import { pruneTimedCache, setTimedCache } from '../runtime/timed-cache.js'
 
 /**
@@ -22,9 +24,7 @@ export interface SessionEndpoint {
 const SESSION_ID_PATTERN = /^[\w-]{1,128}$/
 const LOG_DATABASE_PATTERN = /^logs(?:_(\d+))?\.sqlite$/
 const QUERY_TIMEOUT_MS = 750
-const PROCESS_SESSION_QUERY_TIMEOUT_MS = 3_000
 const ENDPOINT_CACHE_MS = 30_000
-const PROCESS_SESSION_CACHE_MS = 1_000
 const CACHE_MAX_AGE_MS = 30 * 60_000
 const CACHE_MAX_ENTRIES = 256
 const DATABASE_CACHE_MS = 30_000
@@ -38,7 +38,6 @@ const NEWEST_FIRST = 'ORDER BY ts DESC, id DESC LIMIT 1'
 const WEBSOCKET_CONNECTED = 'successfully connected to websocket: '
 
 const endpointCache = new Map<string, { at: number, value: SessionEndpoint | null }>()
-const processSessionCache = new Map<string, { at: number, value: ProcessSession | null }>()
 const databaseCache = new Map<string, { at: number, signature: number, value: string | null }>()
 
 interface StoredEndpoint {
@@ -46,11 +45,6 @@ interface StoredEndpoint {
   origin: string
   evidenceSource: Exclude<EndpointSource, 'persisted'>
   observedAt: string
-}
-
-export interface ProcessSession {
-  sessionId: string
-  rolloutPath: string
 }
 
 export interface CodexLogSchemaInspection {
@@ -154,7 +148,6 @@ function writeStoredEndpoint(
 
 export function clearEndpointCaches(): void {
   endpointCache.clear()
-  processSessionCache.clear()
   databaseCache.clear()
 }
 
@@ -338,104 +331,83 @@ function shellSql(value: string): string {
   return value.replaceAll('\'', '\'\'')
 }
 
-function uniqueThreadSession(rows: string[]): ProcessSession | null {
-  const matched = rows.filter(row => row.includes('|'))
-  // A shared server may own multiple roots. Require explicit binding rather
-  // than choosing the oldest thread and attaching an unrelated conversation.
-  if (matched.length !== 1) {
-    return null
-  }
-  const row = matched[0]!
-  const separator = row.indexOf('|')
-  const sessionId = row.slice(0, separator)
-  const rolloutPath = row.slice(separator + 1)
-  if (SESSION_ID_PATTERN.test(sessionId) && fs.existsSync(rolloutPath)) {
-    return { sessionId, rolloutPath }
-  }
-  return null
+export type OwnedProcessSession = { status: 'ambiguous' } | {
+  status: 'confirmed'
+  source: 'tui' | 'process'
+  sessionId: string
+  rolloutPath: string
+  observedAt: number
 }
 
-/**
- * Resolve a session from the Codex process that owns it. This is needed before
- * a HUD binding has a rollout path: selecting by cwd at that point can borrow a
- * different concurrent session in the same project.
- */
-export function resolveProcessSession(
-  codexPid: number,
+/** Find thread evidence emitted by this launch's Codex processes. */
+export function resolveOwnedProcessSession(
+  codex: LiveProcess,
   cwd: string,
-  since: Date,
   env: NodeJS.ProcessEnv = process.env,
-  now = Date.now(),
-  canClaim?: (rolloutPath?: string) => boolean,
-): ProcessSession | null {
-  if (!Number.isInteger(codexPid) || codexPid <= 0) {
+  table = readProcessTable() as ReadonlyMap<number, LiveProcess> | null,
+): OwnedProcessSession | null {
+  const home = getCodexHome(env)
+  const logs = findCodexLogDatabase(home)
+  const state = findCodexStateDatabase(home)
+  if (!logs || !state || !table || !isSameProcess(codex, table.get(codex.pid)))
     return null
+
+  // The npm launcher and the native Codex process can have separate PIDs.
+  // Only walk through Codex wrappers, never through arbitrary tool processes.
+  const family = new Map([[codex.pid, codex]])
+  for (const parent of family.values()) {
+    for (const child of table.values()) {
+      if (child.parentPid === parent.pid && /(?:^|[/ ])codex(?:\.js)?(?: |$)/.test(child.command)) {
+        family.set(child.pid, child)
+        if (family.size > 16)
+          return null
+      }
+    }
   }
-  const cacheKey = `${getCodexHome(env)}:${codexPid}:${cwd}:${since.getTime()}`
-  const cached = processSessionCache.get(cacheKey)
-  if (cached && now - cached.at < PROCESS_SESSION_CACHE_MS) {
-    return cached.value ? { ...cached.value } : null
-  }
-  const remember = (value: ProcessSession | null): ProcessSession | null => {
-    setTimedCache(processSessionCache, cacheKey, { at: now, value }, CACHE_MAX_AGE_MS, CACHE_MAX_ENTRIES)
-    return value ? { ...value } : null
-  }
-  const database = findCodexLogDatabase(getCodexHome(env))
-  if (!database) {
-    return remember(null)
-  }
-  const ranges = processFamily(codexPid).map(processRange).join(' OR ')
-  if (!ranges) {
-    return remember(null)
-  }
-  // Distinguish threadless process logs from a failed lookup or unrelated PID.
-  const logRows = query(database, [
-    'SELECT DISTINCT COALESCE(thread_id, \'<threadless>\')',
+  const ranges = [...family.values()].map(member => (
+    // ps exposes whole seconds on macOS. Skip the first second to exclude
+    // rows from an earlier process that could have used the same PID.
+    `(${processRange(member.pid)} AND ts > ${Math.floor(member.startedAt / 1_000)})`
+  )).join(' OR ')
+  const rows = query(logs, [
+    'SELECT printf(\'%s|%d|%d|%s\', thread_id, ts, ts_nanos,',
+    '             CASE WHEN target LIKE \'codex_tui::%\' THEN \'tui\' ELSE \'process\' END)',
     '  FROM logs',
-    ` WHERE ts >= ${Math.floor(since.getTime() / 1_000) - 60}`,
+    ' WHERE thread_id IS NOT NULL',
     `   AND (${ranges})`,
-    ' ORDER BY ts ASC, id ASC;',
-  ].join('\n'), PROCESS_SESSION_QUERY_TIMEOUT_MS)
-  const ids = logRows.filter(id => SESSION_ID_PATTERN.test(id))
-  const stateDatabase = findCodexStateDatabase(getCodexHome(env))
-  if (!stateDatabase) {
-    return remember(null)
-  }
-  if (ids.length === 0) {
-    // Only a confirmed threadless TUI may use the launch window. Observe
-    // overlapping launches even before the first rollout appears.
-    if (!logRows.includes('<threadless>') || (canClaim && !canClaim()))
-      return remember(null)
-    const sinceMs = since.getTime()
-    const launchedRows = query(stateDatabase, [
-      'SELECT id || \'|\' || rollout_path',
-      '  FROM threads',
-      ` WHERE cwd = '${shellSql(path.resolve(cwd))}'`,
-      `   AND created_at_ms >= ${sinceMs}`,
-      `   AND created_at_ms <= ${sinceMs + 10 * 60_000}`,
-      '   AND (thread_source = \'user\' OR thread_source IS NULL)',
-      '   AND (agent_path IS NULL OR agent_path = \'\')',
-      ' ORDER BY created_at_ms ASC, id ASC',
-      ' LIMIT 2;',
-    ].join('\n'), PROCESS_SESSION_QUERY_TIMEOUT_MS)
-    const candidate = uniqueThreadSession(launchedRows)
-    // A positive guess must not outlive the ownership check in the cache.
-    if (!candidate || (canClaim && !canClaim(candidate.rolloutPath)))
-      return remember(null)
-    return candidate
-  }
-  const candidates = ids.map(id => `'${shellSql(id.trim())}'`).join(',')
-  const rows = query(stateDatabase, [
-    'SELECT id || \'|\' || rollout_path',
-    '  FROM threads',
-    ` WHERE id IN (${candidates})`,
-    `   AND cwd = '${shellSql(path.resolve(cwd))}'`,
+    ' ORDER BY ts DESC, ts_nanos DESC, id DESC',
+    ' LIMIT 128;',
+  ].join('\n'), QUERY_TIMEOUT_MS)
+  const evidence = rows.flatMap((row) => {
+    const [id, seconds, nanos, source] = row.split('|')
+    const observedAt = Number(seconds) * 1000 + Math.floor(Number(nanos) / 1_000_000)
+    return id && SESSION_ID_PATTERN.test(id) && Number.isFinite(observedAt) && (source === 'tui' || source === 'process')
+      ? [{ id, observedAt, source }]
+      : []
+  })
+  if (evidence.length === 0)
+    return null
+
+  const ids = [...new Set(evidence.map(item => item.id))]
+  const roots = new Map<string, string>()
+  for (const row of query(state, [
+    'SELECT id || \'|\' || rollout_path FROM threads',
+    ` WHERE id IN (${ids.map(id => `'${shellSql(id)}'`).join(',')})`,
+    `   AND cwd = '${shellSql(cwd)}'`,
     '   AND (thread_source = \'user\' OR thread_source IS NULL)',
-    '   AND (agent_path IS NULL OR agent_path = \'\')',
-    ' ORDER BY created_at_ms ASC, id ASC',
-    ' LIMIT 2;',
-  ].join('\n'), PROCESS_SESSION_QUERY_TIMEOUT_MS)
-  return remember(uniqueThreadSession(rows))
+    '   AND (agent_path IS NULL OR agent_path = \'\');',
+  ].join('\n'), QUERY_TIMEOUT_MS)) {
+    const separator = row.indexOf('|')
+    if (separator > 0)
+      roots.set(row.slice(0, separator), row.slice(separator + 1))
+  }
+  const tui = evidence.find(item => item.source === 'tui' && roots.has(item.id))
+  if (!tui && roots.size > 1)
+    return { status: 'ambiguous' }
+  const match = tui ?? evidence.find(item => roots.has(item.id))
+  return match
+    ? { status: 'confirmed', source: match.source as 'tui' | 'process', sessionId: match.id, rolloutPath: roots.get(match.id)!, observedAt: match.observedAt }
+    : null
 }
 
 /**
@@ -456,7 +428,7 @@ export function resolveProcessEndpoint(
     return null
   }
   const codexHome = getCodexHome(env)
-  const cacheKey = `${codexHome}:pid:${codexPid}`
+  const cacheKey = `${codexHome}:pid:${codexPid}:${since.getTime()}`
   const cached = endpointCache.get(cacheKey)
   if (cached && now - cached.at < ENDPOINT_CACHE_MS) {
     return cached.value ? { ...cached.value } : null
@@ -490,7 +462,6 @@ export function resolveProcessEndpoint(
 
 function sweep(now: number): void {
   pruneTimedCache(endpointCache, now, CACHE_MAX_AGE_MS, CACHE_MAX_ENTRIES)
-  pruneTimedCache(processSessionCache, now, CACHE_MAX_AGE_MS, CACHE_MAX_ENTRIES)
 }
 
 /**

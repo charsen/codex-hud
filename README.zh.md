@@ -138,9 +138,9 @@ codex plugin marketplace add https://github.com/konnga/codex-hud.git
 codex plugin add codex-hud@codex-hud
 ```
 
-### 3. 重启 Codex
+### 3. 使用 HUD
 
-安装或更新完成后，请退出当前 Codex 会话并重新启动。如果 shell 仍然指向旧 launcher，先运行 `hash -r` 刷新命令缓存，再执行 `codex`。正在运行的会话不会加载新安装的 Skill，也不会自动获得新版 HUD pane；setup 也无法为已经运行的 Codex TUI 动态添加 pane。新会话下方出现 HUD pane，即表示安装或更新成功。
+首次安装后，启动一个新的 Codex 会话即可打开 HUD 窗格并加载插件 Skill。如果 shell 仍指向旧启动器，先运行 `hash -r`，再执行 `codex`。升级会就地刷新已核实的 tmux HUD 窗格，原 Codex 会话继续运行。新版 Skill 在新 Codex 会话中加载。
 
 ## 常用操作
 
@@ -239,7 +239,7 @@ Codex HUD 支持 CC Switch 常见的余额与用量返回格式，以及 New API
 
 第三方中转返回的 Codex 格式 `codex.rate_limits` 事件会被忽略，因为它可能描述共享上游账户池，而不是用户自己的 OpenAI 套餐。原生用量窗口仅信任 ChatGPT 和 OpenAI API 官方端点。如果 Codex 提供了 `reset_at` / `resets_at`，HUD 会将服务端时间转换为本地日期和时间显示；如果没有返回重置时间，HUD 不会自行估算。
 
-开启额度显示时，具有本地 `auth.json` 凭据的 ChatGPT 会话还会通过官方 [app-server 账户接口](https://learn.chatgpt.com/docs/app-server#6-rate-limits-chatgpt) 定时读取账户的 `codex` 额度，即使没有新的会话日志也会刷新。同一 Codex home、同一账户的多个 HUD 共用每分钟一次的查询。后台读取十秒超时，不创建会话，认证由 Codex 处理。额度快照使用私有文件，按工作区和用户的哈希值隔离，不保存凭据。API Key 和中转会话不启用此查询；仅使用钥匙串或本地凭据不可用时，回退到已观测的日志数据。
+开启额度显示时，具有本地 `auth.json` 凭据的 ChatGPT 会话还会通过官方 [app-server 账户接口](https://learn.chatgpt.com/docs/app-server#6-rate-limits-chatgpt) 定时读取账户的 `codex` 额度，即使没有新的会话日志也会刷新。同一 Codex home、同一账户的多个 HUD 共用每分钟一次的查询。读取限时 45 秒，认证由 Codex 处理，不创建会话。内置 OpenAI 会话启动后若配置被改写且无法确认历史端点，HUD 仍可单独查询登录账户的额度，不混入该会话或共享日志的用量。额度快照使用私有文件，按工作区和用户的哈希值隔离，不保存凭据。API Key 和中转会话不启用此查询；仅使用钥匙串或本地凭据不可用时，回退到已观测的日志数据。
 
 新观测值优先于旧缓存，额度重置后下降也正常接受。查询失败时保留最近成功记录和原观测时间；失败或超过 90 秒的记录会在百分比旁标注“缓存，更新于 …”。这里是 HUD 获取数据的时间，与额度重置时间不同。`doctor --json` 会报告最终数据来源、观测时间、账户查询是否可用，以及最近一次尝试和失败状态。
 
@@ -376,6 +376,10 @@ codex-hud hud-version
 
 HUD 停留在旧会话时，确认该 HUD renderer 的绑定文件，再执行
 `codex-hud bind --session-binding <绑定文件> --session-id <主会话UUID> --cwd <项目目录>`。
+
+运行 `codex-hud doctor --json` 可查看每个受管 HUD 窗口的绑定文件、实际运行版本和额度状态。会话文件暂时不可用或移位后，HUD 按已确认的主线程 ID 恢复。无法确认归属时会在窗格中提示，等待自动恢复或通过 `bind` 确认主会话。
+
+安装会就地刷新已核实的 tmux HUD 渲染窗格，包含使用 HUD 独立 socket 的窗格。Codex 进程及其主窗格保持运行。可先用 `codex-hud install --dry-run` 预览检测到的 HUD 窗格。
 
 启动较慢时，未绑定的启动器会在额外二十秒宽限期后检查唯一的新主会话。
 已被其他 HUD 占用的会话不会被借用；发现多个尚未绑定的窗口同时启动后，

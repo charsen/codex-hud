@@ -1,3 +1,4 @@
+import type { LiveProcess } from '../runtime/process-identity.js'
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -9,8 +10,8 @@ import {
   findCodexStateDatabase,
   inspectCodexLogSchema,
   isOfficialOpenAIEndpoint,
+  resolveOwnedProcessSession,
   resolveProcessEndpoint,
-  resolveProcessSession,
   resolveSessionEndpoint,
 } from './session-endpoint.js'
 
@@ -90,6 +91,10 @@ function addStateThreads(codexHome: string, threads: StateThread[]): void {
       thread.createdAtMs ?? 1,
     ].join(', ')});`),
   ].join('\n')])
+}
+
+function fakeProcess(pid: number, parentPid: number, command = '/fixture/bin/codex'): LiveProcess {
+  return { pid, parentPid, birth: '1000000', startedAt: 1_000_000, command }
 }
 
 function request(ts: number, threadId: string, url: string): LogRow {
@@ -358,130 +363,67 @@ describe('session endpoint resolution', () => {
       { id: 'thread-theirs', rolloutPath: theirs, cwd, createdAtMs: 2_001_000 },
     ])
     clock += 2_000
-    expect(resolveProcessSession(
-      process.pid,
-      cwd,
-      new Date(1_000_000),
-      { CODEX_HOME: codexHome },
-      clock,
-    )).toEqual({ sessionId: 'thread-mine', rolloutPath: mine })
+    const child = fakeProcess(process.pid, 1)
+    expect(resolveOwnedProcessSession(child, cwd, { CODEX_HOME: codexHome }, new Map([[child.pid, child]])))
+      .toMatchObject({ sessionId: 'thread-mine', rolloutPath: mine })
   })
 
-  it('uses a unique thread created after launch when logs omit thread ids', () => {
-    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-project-'))
-    directories.push(cwd)
-    const mine = path.join(cwd, 'rollout-mine.jsonl')
-    fs.writeFileSync(mine, '')
-    const codexHome = codexHomeWithLogs([
-      { ts: 2_000, processUuid: `pid:${process.pid}:tui`, threadId: null, target: 'codex_tui::app', body: '' },
-    ])
-    addStateThreads(codexHome, [
-      { id: 'thread-mine', rolloutPath: mine, cwd, createdAtMs: 1_010_000 },
-    ])
-    expect(resolveProcessSession(
-      process.pid,
-      cwd,
-      new Date(1_000_000),
-      { CODEX_HOME: codexHome },
-      1_020_000,
-    )).toEqual({ sessionId: 'thread-mine', rolloutPath: mine })
-  })
-
-  it('rechecks ownership and refuses fallback for resume or absent process evidence', () => {
+  it('refuses to choose a neighbor when the TUI logs contain no thread ID', () => {
     const home = codexHomeWithLogs([
       { ts: 2_000, processUuid: 'pid:51001:tui', threadId: null, target: 'codex_tui::app', body: '' },
     ])
-    const rolloutPath = path.join(home, 'rollout-window.jsonl')
-    fs.writeFileSync(rolloutPath, '')
-    addStateThreads(home, [{ id: 'thread-window', rolloutPath, cwd: home, createdAtMs: 1_001_000 }])
-    processSnapshot.stdout = ''
-    const resolve = (pid: number, guard: (candidate?: string) => boolean, since = 1_000_000) =>
-      resolveProcessSession(pid, home, new Date(since), { CODEX_HOME: home }, 1_005_000, guard)
-
-    expect(resolve(51001, () => true)?.rolloutPath).toBe(rolloutPath)
-    expect(resolve(51001, candidate => candidate !== rolloutPath)).toBeNull()
-    clearEndpointCaches()
-    expect(resolve(51001, () => false)).toBeNull()
-    expect(resolve(51002, () => true)).toBeNull()
-    expect(resolve(51001, () => true, 1_002_000)).toBeNull()
-  })
-
-  it('does not guess when several new threads match the launch window', () => {
-    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-project-'))
-    directories.push(cwd)
-    const first = path.join(cwd, 'rollout-first.jsonl')
-    const second = path.join(cwd, 'rollout-second.jsonl')
-    fs.writeFileSync(first, '')
-    fs.writeFileSync(second, '')
-    const codexHome = codexHomeWithLogs([
-      { ts: 2_000, processUuid: `pid:${process.pid}:tui`, threadId: null, target: 'codex_tui::app', body: '' },
-    ])
-    addStateThreads(codexHome, [
-      { id: 'thread-first', rolloutPath: first, cwd, createdAtMs: 1_010_000 },
-      { id: 'thread-second', rolloutPath: second, cwd, createdAtMs: 1_020_000 },
-    ])
-    expect(resolveProcessSession(
-      process.pid,
-      cwd,
-      new Date(1_000_000),
-      { CODEX_HOME: codexHome },
-      1_030_000,
-    )).toBeNull()
-  })
-
-  it('does not borrow another process session from the same cwd', () => {
-    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-project-'))
-    directories.push(cwd)
-    const theirs = path.join(cwd, 'rollout-theirs.jsonl')
-    fs.writeFileSync(theirs, '')
-    const codexHome = codexHomeWithLogs([
-      { ts: 2_000, processUuid: 'pid:999999:theirs', threadId: 'thread-theirs', target: 'session', body: '' },
-    ])
-    addStateThreads(codexHome, [
-      { id: 'thread-theirs', rolloutPath: theirs, cwd, createdAtMs: 2_000_000 },
-    ])
-    clock += 2_000
-    expect(resolveProcessSession(
-      process.pid,
-      cwd,
-      new Date(1_000_000),
-      { CODEX_HOME: codexHome },
-      clock,
-    )).toBeNull()
-  })
-
-  it('discovers a delayed app-server rollout through multiple process generations', () => {
-    processSnapshot.stdout = '51001 1\n51002 51001\n51003 51002\n51004 51003\n52001 1\n52002 52001\n'
-    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-project-'))
-    directories.push(cwd)
-    const mine = path.join(cwd, 'mine.jsonl')
-    const theirs = path.join(cwd, 'theirs.jsonl')
-    fs.writeFileSync(mine, '')
-    fs.writeFileSync(theirs, '')
-    const codexHome = codexHomeWithLogs([
-      { ts: 1_420, processUuid: 'pid:51003:daemon', threadId: 'thread-mine', target: 'session', body: '' },
-      { ts: 1_410, processUuid: 'pid:52002:neighbor', threadId: 'thread-theirs', target: 'session', body: '' },
-    ])
-    addStateThreads(codexHome, [
-      { id: 'thread-mine', rolloutPath: mine, cwd, createdAtMs: 1_420_000 },
-      { id: 'thread-theirs', rolloutPath: theirs, cwd, createdAtMs: 1_410_000 },
-    ])
-    expect(resolveProcessSession(51001, cwd, new Date(1_000_000), { CODEX_HOME: codexHome }))
-      .toEqual({ sessionId: 'thread-mine', rolloutPath: mine })
-  })
-
-  it('does not guess between root threads owned by the same descendant server', () => {
-    processSnapshot.stdout = '51001 1\n51002 51001\n51003 51002\n'
-    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-project-'))
-    directories.push(cwd)
-    const rollout = path.join(cwd, 'rollout.jsonl')
+    const rollout = path.join(home, 'rollout-window.jsonl')
     fs.writeFileSync(rollout, '')
-    const codexHome = codexHomeWithLogs([
-      { ts: 1_420, processUuid: 'pid:51003:daemon', threadId: 'thread-a', target: 'session', body: '' },
-      { ts: 1_430, processUuid: 'pid:51003:daemon', threadId: 'thread-b', target: 'session', body: '' },
+    addStateThreads(home, [{ id: 'thread-window', rolloutPath: rollout, cwd: home }])
+    const root = fakeProcess(51001, 1)
+    expect(resolveOwnedProcessSession(root, home, { CODEX_HOME: home }, new Map([[root.pid, root]]))).toBeNull()
+  })
+
+  it('finds evidence in the npm child family without borrowing adjacent windows', () => {
+    const home = codexHomeWithLogs([
+      { ts: 1_420, processUuid: 'pid:51003:daemon', threadId: 'thread-mine', target: 'session', body: '' },
+      { ts: 1_430, processUuid: 'pid:52002:neighbor', threadId: 'thread-theirs', target: 'session', body: '' },
+      { ts: 1_440, processUuid: 'pid:51006:tool', threadId: 'thread-tool', target: 'session', body: '' },
     ])
-    addStateThreads(codexHome, ['thread-a', 'thread-b'].map(id => ({ id, rolloutPath: rollout, cwd })))
-    expect(resolveProcessSession(51001, cwd, new Date(1_000_000), { CODEX_HOME: codexHome })).toBeNull()
+    const cwd = path.join(home, 'project')
+    const mine = path.join(home, 'mine.jsonl')
+    addStateThreads(home, [
+      { id: 'thread-mine', rolloutPath: mine, cwd },
+      { id: 'thread-theirs', rolloutPath: '/other.jsonl', cwd },
+      { id: 'thread-tool', rolloutPath: '/tool.jsonl', cwd },
+    ])
+    const processes = [
+      fakeProcess(51001, 1),
+      fakeProcess(51002, 51001),
+      fakeProcess(51003, 51002),
+      fakeProcess(52001, 1),
+      fakeProcess(52002, 52001),
+      fakeProcess(51005, 51003, '/bin/zsh'),
+      fakeProcess(51006, 51005),
+    ]
+    expect(resolveOwnedProcessSession(processes[0]!, cwd, { CODEX_HOME: home }, new Map(processes.map(child => [child.pid, child]))))
+      .toMatchObject({ status: 'confirmed', source: 'process', sessionId: 'thread-mine', rolloutPath: mine })
+  })
+
+  it('uses recent TUI switching evidence and refuses ambiguous server activity', () => {
+    const logs: LogRow[] = [
+      { ts: 1_420, processUuid: 'pid:51002:daemon', threadId: 'thread-a', target: 'session', body: '' },
+      { ts: 1_430, processUuid: 'pid:51002:daemon', threadId: 'thread-b', target: 'session', body: '' },
+    ]
+    const root = fakeProcess(51001, 1)
+    const child = fakeProcess(51002, 51001)
+    const table = new Map([[root.pid, root], [child.pid, child]])
+    const home = codexHomeWithLogs(logs)
+    addStateThreads(home, ['thread-a', 'thread-b'].map(id => ({ id, rolloutPath: '/fixture.jsonl', cwd: home })))
+    expect(resolveOwnedProcessSession(root, home, { CODEX_HOME: home }, table)).toEqual({ status: 'ambiguous' })
+    const switched = codexHomeWithLogs([
+      ...logs,
+      { ts: 1_440, tsNanos: 900_000_000, processUuid: 'pid:51001:tui', threadId: 'thread-a', target: 'codex_tui::app', body: '' },
+      { ts: 1_450, processUuid: 'pid:51002:daemon', threadId: 'thread-b', target: 'session', body: '' },
+    ])
+    addStateThreads(switched, ['thread-a', 'thread-b'].map(id => ({ id, rolloutPath: '/fixture.jsonl', cwd: home })))
+    expect(resolveOwnedProcessSession(root, home, { CODEX_HOME: switched }, table))
+      .toMatchObject({ status: 'confirmed', source: 'tui', sessionId: 'thread-a', observedAt: 1_440_900 })
   })
 
   it('ignores malformed process rows and cycles while finding a descendant endpoint', () => {

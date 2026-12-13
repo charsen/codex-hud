@@ -138,9 +138,9 @@ codex plugin marketplace add https://github.com/konnga/codex-hud.git
 codex plugin add codex-hud@codex-hud
 ```
 
-### 3. Restart Codex
+### 3. Use the HUD
 
-After installation or an update, exit the current Codex session and start a new one. If your shell still resolves an older launcher, run `hash -r` before starting `codex` again. The running session cannot load newly installed Skills or receive a new HUD pane; setup cannot add a pane to an already running Codex TUI. The update is complete when the new session opens with a HUD pane below Codex.
+After a first installation, start a new Codex session to open its HUD pane and load the plugin Skills. If the shell resolves an older launcher, run `hash -r` before starting `codex`. During upgrades, verified tmux HUD panes refresh in place while their Codex sessions keep running. Newly installed Skills load when you start a new Codex session.
 
 ## Everyday commands
 
@@ -239,7 +239,7 @@ The default `general` template follows CC Switch's common query shapes. It first
 
 Codex-shaped `codex.rate_limits` events returned by third-party relays are ignored because they may describe a shared upstream pool rather than the user's OpenAI subscription. Native usage windows are trusted only for official ChatGPT and OpenAI API endpoints. When Codex provides `reset_at`/`resets_at`, HUD displays that server-provided timestamp as a local date and time; if no reset timestamp is available, it does not invent one.
 
-While quota is visible, ChatGPT sessions with local `auth.json` credentials also refresh the account's `codex` quota bucket through the official [app-server account API](https://learn.chatgpt.com/docs/app-server#6-rate-limits-chatgpt), even when no rollout events arrive. HUDs sharing a Codex home and account share one read per minute. The background reader has a ten-second timeout and does not start a conversation; Codex handles authentication. Account snapshots use private files partitioned by a hash of the workspace and user, without storing credentials. API-key and relay sessions do not use this reader; keyring-only or unavailable credentials fall back to observed telemetry.
+While quota is visible, ChatGPT sessions with local `auth.json` credentials also refresh the account's `codex` quota bucket through the official [app-server account API](https://learn.chatgpt.com/docs/app-server#6-rate-limits-chatgpt), even when no rollout events arrive. HUDs sharing a Codex home and account share one read per minute. The reader times out after 45 seconds. Codex handles authentication without starting a conversation. If configuration changes after a built-in OpenAI session starts and the endpoint is unknown, the HUD can still show the signed-in account’s own quota without trusting the session or shared logs. Account snapshots use private files partitioned by a hash of the workspace and user, without storing credentials. API-key and relay sessions do not use this reader; keyring-only or unavailable credentials fall back to observed telemetry.
 
 Newer observations take precedence over older caches, including when a quota reset lowers usage. A failed refresh preserves the last successful snapshot and its observation time. Failed reads and observations older than 90 seconds display `cached, updated …` beside the percentage. The time is when HUD obtained the observation, not the quota reset time. `doctor --json` reports the selected source/time, whether account polling is available, and the last attempt/failure state.
 
@@ -385,6 +385,10 @@ For slow startup, an unbound launcher also checks for a unique new root after an
 additional twenty-second grace period. It never borrows a root claimed by another
 HUD, and overlapping unresolved launches require process evidence or explicit
 binding. The original ten-second discovery lock is not extended.
+
+Use `codex-hud doctor --json` to find the binding file, running build, and quota status for each managed HUD window. The HUD tracks the confirmed root ID if its rollout moves or is temporarily unavailable. If it cannot verify the conversation, it shows an ownership message until it can recover or you confirm the root with `bind`.
+
+A managed install refreshes verified tmux HUD renderers in place, including those on private HUD sockets. The Codex processes and their panes stay open. Run `codex-hud install --dry-run` to preview the discovered HUD panes.
 
 | Symptom                                             | Fix                                                       |
 | --------------------------------------------------- | --------------------------------------------------------- |

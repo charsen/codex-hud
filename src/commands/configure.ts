@@ -6,11 +6,10 @@ import * as prompts from '@clack/prompts'
 import { refreshAccountUsage } from '../codex/account-usage.js'
 import { readConfiguredExternalUsage } from '../codex/external-usage.js'
 import { persistRolloutRateLimits, readLatestLoggedRateLimits } from '../codex/log-rate-limits.js'
-import { evaluateUsageTrust } from '../codex/rate-limits.js'
 import { RolloutParser } from '../codex/rollout-parser.js'
 import { isOfficialOpenAIEndpoint, resolveSessionEndpoint } from '../codex/session-endpoint.js'
 import { findActiveSession } from '../codex/session-finder.js'
-import { hasTrustedOpenAiAuth } from '../collectors/session-metadata.js'
+import { resolveUsageAccess } from '../collectors/session-metadata.js'
 import {
   applyGuidedElementChanges,
   GUIDED_ELEMENTS,
@@ -232,10 +231,7 @@ async function preview(config: HudConfig): Promise<string> {
   const now = new Date()
   const rollout = parser.parse()
   const endpoint = rollout.session ? resolveSessionEndpoint(rollout.session.id) : null
-  const usageTrust = evaluateUsageTrust(
-    endpoint?.url ?? null,
-    hasTrustedOpenAiAuth(rollout.session, process.env),
-  )
+  const usageTrust = resolveUsageAccess(endpoint?.url ?? null, rollout.session)
   if (usageTrust.trusted) {
     persistRolloutRateLimits(
       rollout.usage,
@@ -259,7 +255,7 @@ async function preview(config: HudConfig): Promise<string> {
     loggedUsage,
     queriedUsage,
     endpoint?.url ?? null,
-    config.display.showUsage && usageTrust.trusted ? await refreshAccountUsage(usageTrust.effectiveEndpoint) : null,
+    config.display.showUsage && usageTrust.accountEndpoint ? await refreshAccountUsage(usageTrust.accountEndpoint) : null,
   )
   return renderHud({
     config,

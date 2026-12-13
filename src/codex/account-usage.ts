@@ -14,7 +14,11 @@ import { HUD_VERSION } from '../version.js'
 import { mergeUsageData, normalizeAccountRateLimits, observeUsage } from './rate-limits.js'
 
 export const ACCOUNT_USAGE_REFRESH_MS = 60_000
-export const ACCOUNT_USAGE_TIMEOUT_MS = 10_000
+// A slow account read can outlast ten seconds. Bound it below the shared
+// refresh interval, leaving time for EOF and process-tree cleanup.
+export const ACCOUNT_USAGE_TIMEOUT_MS = 45_000
+// Retire stalled readers before another HUD takes over on the next poll.
+const READER_LEASE_MS = ACCOUNT_USAGE_TIMEOUT_MS + 5000
 const MAX_RESPONSE_BYTES = 256 * 1024
 const localAttempts = new Map<string, { at: number, failed: boolean }>()
 
@@ -347,7 +351,7 @@ export async function refreshAccountUsage(endpoint: string | null, env: NodeJS.P
     try {
       fs.mkdirSync(context.directory, { recursive: true, mode: 0o700 })
       // Recover a crashed reader. Normal requests end well before this lease.
-      if (fs.existsSync(lock) && Date.now() - fs.statSync(lock).mtimeMs > ACCOUNT_USAGE_TIMEOUT_MS * 3) {
+      if (fs.existsSync(lock) && Date.now() - fs.statSync(lock).mtimeMs >= READER_LEASE_MS) {
         fs.rmdirSync(lock)
       }
       fs.mkdirSync(lock, { mode: 0o700 })
@@ -367,7 +371,7 @@ export async function refreshAccountUsage(endpoint: string | null, env: NodeJS.P
       }
       // A suspended reader may resume after another process recovered its
       // lease. Never overwrite that process's newer result or remove its lock.
-      if (!stillOwnsLock() || Date.now() - attemptedAt > ACCOUNT_USAGE_TIMEOUT_MS * 2) {
+      if (!stillOwnsLock() || Date.now() - attemptedAt >= READER_LEASE_MS) {
         return status(context)
       }
       writeStored(context, {
@@ -408,6 +412,10 @@ export async function refreshAccountUsage(endpoint: string | null, env: NodeJS.P
   return promise
 }
 
+export function inspectAccountUsage(endpoint: string | null, env: NodeJS.ProcessEnv = process.env): AccountUsageStatus {
+  return status(accountContext(endpoint, env))
+}
+
 export function readCachedAccountUsage(endpoint: string | null, env: NodeJS.ProcessEnv = process.env, onRefresh?: () => void): AccountUsageStatus {
   const context = accountContext(endpoint, env)
   const current = status(context)
@@ -423,7 +431,15 @@ export function readCachedAccountUsage(endpoint: string | null, env: NodeJS.Proc
   return current
 }
 
-export function selectAccountUsage(rollout: UsageData | null, logged: UsageData | null, account: AccountUsageStatus | null): UsageData | null {
+export function selectAccountUsage(rollout: UsageData | null, logged: UsageData | null, account: AccountUsageStatus | null, access?: { trusted: boolean, accountEndpoint: string | null }): UsageData | null {
+  if (access && !access.trusted) {
+    // Only the signed-in account's isolated snapshot is admissible here.
+    if (!access.accountEndpoint || !account?.enabled) {
+      return null
+    }
+    rollout = null
+    logged = null
+  }
   // Origin-only legacy caches cannot establish which signed-in account owned
   // an observation. With an identified account, use its cache and recent local
   // rollout observations only; reject observations predating the auth file.

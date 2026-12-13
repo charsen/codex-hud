@@ -7,7 +7,6 @@ import type { HudState, UsageData } from '../types/state.js'
 import process from 'node:process'
 import { selectAccountUsage } from '../codex/account-usage.js'
 import { resolveUsageData } from '../codex/external-usage.js'
-import { evaluateUsageTrust } from '../codex/rate-limits.js'
 import { readSelectedModel } from '../codex/session-model.js'
 import {
   collectAgentSnapshot,
@@ -16,7 +15,7 @@ import {
   collectMemoryInfo,
   collectProjectInfo,
   collectSessionTitle,
-  hasTrustedOpenAiAuth,
+  resolveUsageAccess,
 } from '../collectors/index.js'
 
 export function buildHudState(
@@ -32,12 +31,9 @@ export function buildHudState(
   accountUsage: AccountUsageStatus | null = null,
 ): HudState {
   const workspaceRoots = rollout.session?.workspaceRoots ?? []
-  const usageTrust = evaluateUsageTrust(
-    endpoint,
-    hasTrustedOpenAiAuth(rollout.session, process.env),
-  )
+  const usageTrust = resolveUsageAccess(endpoint, rollout.session)
   const usage = resolveUsageData(
-    usageTrust.trusted ? selectAccountUsage(rollout.usage, loggedUsage, accountUsage) : null,
+    selectAccountUsage(rollout.usage, loggedUsage, accountUsage, usageTrust),
     config.display,
     now,
   )

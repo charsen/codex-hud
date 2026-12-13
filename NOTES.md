@@ -1,5 +1,10 @@
 # Notes
 
+## 2026-12-13
+
+- Symptom: weekly quota disappeared in a long-running built-in OpenAI session after an unrelated config rewrite. Without endpoint logs, the freshness guard also disabled the independent account reader. Keep rollout and log trust separate from the pinned ChatGPT account query. Verify both the plugin and managed doctors against the same project because their runtime copies may differ.
+- Symptom: slow account requests left the HUD on cached data. The former ten-second cutoff could expire during the account handshake. Allow the reader up to 45 seconds and expire abandoned locks before the next shared poll. Keep the last successful timestamp visible on failure.
+
 ## 2026-10-26
 
 - Symptom: a HUD shows only the project and elapsed time when a shared app-server first creates its thread about eleven seconds after launch. Cause: the thread timestamp falls outside the ten-second discovery window, and the TUI's logs do not identify the shared-server thread. Fix: retain the original discovery boundary, then allow a unique late root within an additional twenty-second grace period; reject roots claimed by other windows and permanently stop guessing after overlapping unresolved launches. Existing affected windows can be repaired with an explicit `bind` without restarting Codex.

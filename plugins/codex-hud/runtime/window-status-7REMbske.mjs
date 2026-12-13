@@ -806,6 +806,71 @@ function getLegacyStateDirectory(env = process.env) {
 }
 
 //#endregion
+//#region src/runtime/process-identity.ts
+function readProcessTable(pids) {
+	if (pids && pids.length === 0) return /* @__PURE__ */ new Map();
+	const result = spawnSync("/bin/ps", [
+		"-ww",
+		...pids ? ["-p", [...new Set(pids)].join(",")] : ["-ax"],
+		"-o",
+		"pid=,ppid=,lstart=,stat=,command="
+	], {
+		encoding: "utf8",
+		env: {
+			...process.env,
+			LC_ALL: "C"
+		},
+		timeout: 1e3,
+		maxBuffer: 8 * 1024 * 1024
+	});
+	if (result.status !== 0 && !(pids && result.status === 1 && !result.stderr && !result.stdout?.trim())) return null;
+	const table = /* @__PURE__ */ new Map();
+	for (const line of result.stdout.split("\n")) {
+		const match = /^\s*(\d+)\s+(\d+)\s+(\w{3} \w{3}\s+\d+ \d{2}:\d{2}:\d{2} \d{4})\s+(\S+)\s+(\S.*)$/.exec(line);
+		if (!match || match[4].startsWith("Z")) continue;
+		const pid = Number(match[1]);
+		const startedAt = Date.parse(match[3]);
+		if (!Number.isFinite(startedAt)) continue;
+		let birth = String(startedAt);
+		if (process.platform === "linux") try {
+			const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+			const ticks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+			if (ticks && /^\d+$/.test(ticks)) birth = `${startedAt}:${ticks}`;
+		} catch {
+			continue;
+		}
+		table.set(pid, {
+			pid,
+			parentPid: Number(match[2]),
+			birth,
+			startedAt,
+			command: match[5]
+		});
+	}
+	return table;
+}
+function isSameProcess(identity, live) {
+	return live?.pid === identity.pid && live.birth === identity.birth;
+}
+function processAbsent(pid) {
+	try {
+		process.kill(pid, 0);
+		return false;
+	} catch (error) {
+		return error.code === "ESRCH";
+	}
+}
+function processDescendsFrom(table, pid, ancestor) {
+	const visited = /* @__PURE__ */ new Set();
+	while (pid > 0 && !visited.has(pid)) {
+		if (pid === ancestor) return true;
+		visited.add(pid);
+		pid = table.get(pid)?.parentPid ?? 0;
+	}
+	return false;
+}
+
+//#endregion
 //#region src/runtime/timed-cache.ts
 function pruneTimedCache(cache, now, maxAgeMs, maxEntries) {
 	for (const [key, entry] of cache) if (now - entry.at > maxAgeMs) cache.delete(key);
@@ -823,9 +888,7 @@ function setTimedCache(cache, key, entry, maxAgeMs, maxEntries) {
 const SESSION_ID_PATTERN = /^[\w-]{1,128}$/;
 const LOG_DATABASE_PATTERN = /^logs(?:_(\d+))?\.sqlite$/;
 const QUERY_TIMEOUT_MS$1 = 750;
-const PROCESS_SESSION_QUERY_TIMEOUT_MS = 3e3;
 const ENDPOINT_CACHE_MS = 3e4;
-const PROCESS_SESSION_CACHE_MS = 1e3;
 const CACHE_MAX_AGE_MS$2 = 30 * 6e4;
 const CACHE_MAX_ENTRIES$2 = 256;
 const DATABASE_CACHE_MS = 3e4;
@@ -836,7 +899,6 @@ const STORED_ENDPOINT_MAX_BYTES = 4 * 1024;
 const NEWEST_FIRST = "ORDER BY ts DESC, id DESC LIMIT 1";
 const WEBSOCKET_CONNECTED = "successfully connected to websocket: ";
 const endpointCache = /* @__PURE__ */ new Map();
-const processSessionCache = /* @__PURE__ */ new Map();
 const databaseCache = /* @__PURE__ */ new Map();
 function storedEndpointDirectory(env) {
 	return path.join(getHudStateDirectory(env), "session-endpoints");
@@ -1074,77 +1136,57 @@ function processFamily(pid) {
 function shellSql(value) {
 	return value.replaceAll("'", "''");
 }
-function uniqueThreadSession(rows) {
-	const matched = rows.filter((row) => row.includes("|"));
-	if (matched.length !== 1) return null;
-	const row = matched[0];
-	const separator = row.indexOf("|");
-	const sessionId = row.slice(0, separator);
-	const rolloutPath = row.slice(separator + 1);
-	if (SESSION_ID_PATTERN.test(sessionId) && fs.existsSync(rolloutPath)) return {
-		sessionId,
-		rolloutPath
-	};
-	return null;
-}
-/**
-* Resolve a session from the Codex process that owns it. This is needed before
-* a HUD binding has a rollout path: selecting by cwd at that point can borrow a
-* different concurrent session in the same project.
-*/
-function resolveProcessSession(codexPid, cwd, since, env = process.env, now = Date.now(), canClaim) {
-	if (!Number.isInteger(codexPid) || codexPid <= 0) return null;
-	const cacheKey = `${getCodexHome(env)}:${codexPid}:${cwd}:${since.getTime()}`;
-	const cached = processSessionCache.get(cacheKey);
-	if (cached && now - cached.at < PROCESS_SESSION_CACHE_MS) return cached.value ? { ...cached.value } : null;
-	const remember = (value) => {
-		setTimedCache(processSessionCache, cacheKey, {
-			at: now,
-			value
-		}, CACHE_MAX_AGE_MS$2, CACHE_MAX_ENTRIES$2);
-		return value ? { ...value } : null;
-	};
-	const database = findCodexLogDatabase(getCodexHome(env));
-	if (!database) return remember(null);
-	const ranges = processFamily(codexPid).map(processRange).join(" OR ");
-	if (!ranges) return remember(null);
-	const logRows = query(database, [
-		"SELECT DISTINCT COALESCE(thread_id, '<threadless>')",
-		"  FROM logs",
-		` WHERE ts >= ${Math.floor(since.getTime() / 1e3) - 60}`,
-		`   AND (${ranges})`,
-		" ORDER BY ts ASC, id ASC;"
-	].join("\n"), PROCESS_SESSION_QUERY_TIMEOUT_MS);
-	const ids = logRows.filter((id) => SESSION_ID_PATTERN.test(id));
-	const stateDatabase = findCodexStateDatabase(getCodexHome(env));
-	if (!stateDatabase) return remember(null);
-	if (ids.length === 0) {
-		if (!logRows.includes("<threadless>") || canClaim && !canClaim()) return remember(null);
-		const sinceMs = since.getTime();
-		const candidate = uniqueThreadSession(query(stateDatabase, [
-			"SELECT id || '|' || rollout_path",
-			"  FROM threads",
-			` WHERE cwd = '${shellSql(path.resolve(cwd))}'`,
-			`   AND created_at_ms >= ${sinceMs}`,
-			`   AND created_at_ms <= ${sinceMs + 10 * 6e4}`,
-			"   AND (thread_source = 'user' OR thread_source IS NULL)",
-			"   AND (agent_path IS NULL OR agent_path = '')",
-			" ORDER BY created_at_ms ASC, id ASC",
-			" LIMIT 2;"
-		].join("\n"), PROCESS_SESSION_QUERY_TIMEOUT_MS));
-		if (!candidate || canClaim && !canClaim(candidate.rolloutPath)) return remember(null);
-		return candidate;
+/** Find thread evidence emitted by this launch's Codex processes. */
+function resolveOwnedProcessSession(codex, cwd, env = process.env, table = readProcessTable()) {
+	const home = getCodexHome(env);
+	const logs = findCodexLogDatabase(home);
+	const state = findCodexStateDatabase(home);
+	if (!logs || !state || !table || !isSameProcess(codex, table.get(codex.pid))) return null;
+	const family = /* @__PURE__ */ new Map([[codex.pid, codex]]);
+	for (const parent of family.values()) for (const child of table.values()) if (child.parentPid === parent.pid && /(?:^|[/ ])codex(?:\.js)?(?: |$)/.test(child.command)) {
+		family.set(child.pid, child);
+		if (family.size > 16) return null;
 	}
-	return remember(uniqueThreadSession(query(stateDatabase, [
-		"SELECT id || '|' || rollout_path",
-		"  FROM threads",
-		` WHERE id IN (${ids.map((id) => `'${shellSql(id.trim())}'`).join(",")})`,
-		`   AND cwd = '${shellSql(path.resolve(cwd))}'`,
+	const evidence = query(logs, [
+		"SELECT printf('%s|%d|%d|%s', thread_id, ts, ts_nanos,",
+		"             CASE WHEN target LIKE 'codex_tui::%' THEN 'tui' ELSE 'process' END)",
+		"  FROM logs",
+		" WHERE thread_id IS NOT NULL",
+		`   AND (${[...family.values()].map((member) => `(${processRange(member.pid)} AND ts > ${Math.floor(member.startedAt / 1e3)})`).join(" OR ")})`,
+		" ORDER BY ts DESC, ts_nanos DESC, id DESC",
+		" LIMIT 128;"
+	].join("\n"), QUERY_TIMEOUT_MS$1).flatMap((row) => {
+		const [id, seconds, nanos, source] = row.split("|");
+		const observedAt = Number(seconds) * 1e3 + Math.floor(Number(nanos) / 1e6);
+		return id && SESSION_ID_PATTERN.test(id) && Number.isFinite(observedAt) && (source === "tui" || source === "process") ? [{
+			id,
+			observedAt,
+			source
+		}] : [];
+	});
+	if (evidence.length === 0) return null;
+	const ids = [...new Set(evidence.map((item) => item.id))];
+	const roots = /* @__PURE__ */ new Map();
+	for (const row of query(state, [
+		"SELECT id || '|' || rollout_path FROM threads",
+		` WHERE id IN (${ids.map((id) => `'${shellSql(id)}'`).join(",")})`,
+		`   AND cwd = '${shellSql(cwd)}'`,
 		"   AND (thread_source = 'user' OR thread_source IS NULL)",
-		"   AND (agent_path IS NULL OR agent_path = '')",
-		" ORDER BY created_at_ms ASC, id ASC",
-		" LIMIT 2;"
-	].join("\n"), PROCESS_SESSION_QUERY_TIMEOUT_MS)));
+		"   AND (agent_path IS NULL OR agent_path = '');"
+	].join("\n"), QUERY_TIMEOUT_MS$1)) {
+		const separator = row.indexOf("|");
+		if (separator > 0) roots.set(row.slice(0, separator), row.slice(separator + 1));
+	}
+	const tui = evidence.find((item) => item.source === "tui" && roots.has(item.id));
+	if (!tui && roots.size > 1) return { status: "ambiguous" };
+	const match = tui ?? evidence.find((item) => roots.has(item.id));
+	return match ? {
+		status: "confirmed",
+		source: match.source,
+		sessionId: match.id,
+		rolloutPath: roots.get(match.id),
+		observedAt: match.observedAt
+	} : null;
 }
 /**
 * The endpoint of a Codex process that has not created a session yet. Codex
@@ -1157,7 +1199,7 @@ function resolveProcessSession(codexPid, cwd, since, env = process.env, now = Da
 function resolveProcessEndpoint(codexPid, since, env = process.env, now = Date.now()) {
 	if (!Number.isInteger(codexPid) || codexPid <= 0) return null;
 	const codexHome = getCodexHome(env);
-	const cacheKey = `${codexHome}:pid:${codexPid}`;
+	const cacheKey = `${codexHome}:pid:${codexPid}:${since.getTime()}`;
 	const cached = endpointCache.get(cacheKey);
 	if (cached && now - cached.at < ENDPOINT_CACHE_MS) return cached.value ? { ...cached.value } : null;
 	const database = findCodexLogDatabase(codexHome);
@@ -1189,7 +1231,6 @@ function resolveProcessEndpoint(codexPid, since, env = process.env, now = Date.n
 }
 function sweep(now) {
 	pruneTimedCache(endpointCache, now, CACHE_MAX_AGE_MS$2, CACHE_MAX_ENTRIES$2);
-	pruneTimedCache(processSessionCache, now, CACHE_MAX_AGE_MS$2, CACHE_MAX_ENTRIES$2);
 }
 /**
 * The session id doubles as the tracing `thread_id`, so Codex's own log is the
@@ -1251,6 +1292,147 @@ function resolveSessionEndpoint(sessionId, env = process.env, now = Date.now()) 
 		};
 	}
 	return remember(fallback ?? cached?.value ?? readStoredEndpoint(sessionId, env, now));
+}
+
+//#endregion
+//#region src/codex/rate-limits.ts
+function numberValue$1(...values) {
+	for (const value of values) if (typeof value === "number" && Number.isFinite(value)) return value;
+	return null;
+}
+function resetDate(value) {
+	if (typeof value === "number" && Number.isFinite(value)) {
+		const milliseconds = value > 1e10 ? value : value * 1e3;
+		const date = new Date(milliseconds);
+		return Number.isNaN(date.getTime()) ? null : date;
+	}
+	if (typeof value === "string" && value) {
+		const date = new Date(value);
+		return Number.isNaN(date.getTime()) ? null : date;
+	}
+	return null;
+}
+function labelForWindow(window, fallback) {
+	const minutes = numberValue$1(window.window_minutes);
+	if (minutes === null) return fallback;
+	if (minutes % 10080 === 0) return `${minutes / 10080}w`;
+	if (minutes % 1440 === 0) return `${minutes / 1440}d`;
+	if (minutes % 60 === 0) return `${minutes / 60}h`;
+	return `${minutes}m`;
+}
+function normalizeWindow(value, fallbackLabel, individual = false) {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+	const window = value;
+	const rawPercent = individual ? numberValue$1(typeof window.remaining_percent === "number" ? 100 - window.remaining_percent : null, window.used_percent, window.used_percentage, window.utilization) : numberValue$1(window.used_percent, window.used_percentage, window.utilization);
+	const percent = rawPercent === null ? null : Math.min(100, Math.max(0, rawPercent));
+	const observedAt = resetDate(window.hud_observed_at);
+	return {
+		...observedAt ? { observedAt } : {},
+		label: labelForWindow(window, fallbackLabel),
+		percent,
+		resetAt: resetDate(window.resets_at ?? window.reset_at),
+		windowMinutes: numberValue$1(window.window_minutes)
+	};
+}
+function normalizeRateLimits(raw) {
+	if (!raw) return null;
+	const credits = raw.credits && typeof raw.credits === "object" ? raw.credits : null;
+	const rawBalance = credits && typeof credits.balance === "string" ? credits.balance.trim() : "";
+	const balance = credits && rawBalance && !(credits.has_credits === false && rawBalance === "0") ? rawBalance : null;
+	const usage = {
+		primary: normalizeWindow(raw.primary, "limit"),
+		secondary: normalizeWindow(raw.secondary, "limit"),
+		individual: normalizeWindow(raw.individual_limit, "spend", true),
+		planType: typeof raw.plan_type === "string" ? raw.plan_type : null,
+		balanceLabel: balance,
+		limitReachedType: typeof raw.rate_limit_reached_type === "string" ? raw.rate_limit_reached_type : raw.spend_control_reached === true ? "spend_control_reached" : null
+	};
+	return usage.primary || usage.secondary || usage.individual || usage.planType || usage.balanceLabel || usage.limitReachedType ? usage : null;
+}
+/**
+* Normalize only the account-wide Codex quota. Newer Codex builds also emit
+* named, model-specific limits (for example `codex_bengalfox`) through the
+* same field; those must not replace the ChatGPT account windows in the HUD.
+* Older rollout contracts had no limit id, so an absent id remains valid.
+*/
+function normalizeAccountRateLimits(raw) {
+	const limitId = typeof raw?.limit_id === "string" ? raw.limit_id.trim().toLowerCase() : "";
+	return !limitId || limitId === "codex" ? normalizeRateLimits(raw) : null;
+}
+function sameWindow(left, right) {
+	if (left.windowMinutes !== null && left.windowMinutes !== void 0 && right.windowMinutes !== null && right.windowMinutes !== void 0) return left.windowMinutes === right.windowMinutes;
+	if (left.label !== "limit" && right.label !== "limit" && left.label === right.label) return true;
+	return Boolean(left.resetAt && right.resetAt && Math.abs(left.resetAt.getTime() - right.resetAt.getTime()) <= 6e4);
+}
+function mergeWindows(current, observed) {
+	const windows = [current.primary, current.secondary].filter((window) => Boolean(window));
+	for (const window of [observed.primary, observed.secondary]) {
+		if (!window) continue;
+		const index = windows.findIndex((candidate) => sameWindow(candidate, window));
+		if (index >= 0) {
+			const previous = windows[index];
+			if (!previous.observedAt || !window.observedAt || window.observedAt >= previous.observedAt) windows[index] = window;
+		} else windows.push(window);
+	}
+	windows.sort((left, right) => (left.windowMinutes ?? Number.MAX_SAFE_INTEGER) - (right.windowMinutes ?? Number.MAX_SAFE_INTEGER));
+	return [windows[0] ?? null, windows[1] ?? null];
+}
+/** Merge a newer account-wide observation without confusing its window slots. */
+function mergeUsageData(current, observed) {
+	if (!current) return observed;
+	if (!observed) return current;
+	if (current.observedAt && observed.observedAt && current.observedAt > observed.observedAt) return mergeUsageData(observed, current);
+	if (observed.complete) return observed;
+	const [primary, secondary] = mergeWindows(current, observed);
+	return {
+		...observed.observedAt ? {
+			observedAt: observed.observedAt,
+			source: observed.source
+		} : {},
+		primary,
+		secondary,
+		individual: current.individual?.observedAt && observed.individual?.observedAt && current.individual.observedAt > observed.individual.observedAt ? current.individual : observed.individual ?? current.individual,
+		planType: observed.planType ?? current.planType,
+		balanceLabel: observed.balanceLabel ?? current.balanceLabel,
+		limitReachedType: observed.limitReachedType ?? current.limitReachedType
+	};
+}
+function observeUsage(usage, observedAt, source) {
+	if (!usage || !observedAt) return usage;
+	const stamp = (window) => window ? {
+		...window,
+		observedAt: window.observedAt ?? observedAt
+	} : null;
+	return {
+		...usage,
+		observedAt,
+		source,
+		primary: stamp(usage.primary),
+		secondary: stamp(usage.secondary),
+		individual: stamp(usage.individual)
+	};
+}
+function evaluateUsageTrust(endpoint, trustedOpenAiAuth) {
+	if (isOfficialOpenAIEndpoint(endpoint)) return {
+		trusted: true,
+		reason: "official-endpoint",
+		effectiveEndpoint: endpoint
+	};
+	if (endpoint) return {
+		trusted: false,
+		reason: "untrusted-endpoint",
+		effectiveEndpoint: endpoint
+	};
+	if (trustedOpenAiAuth) return {
+		trusted: true,
+		reason: "chatgpt-auth",
+		effectiveEndpoint: "https://chatgpt.com"
+	};
+	return {
+		trusted: false,
+		reason: "endpoint-unknown",
+		effectiveEndpoint: null
+	};
 }
 
 //#endregion
@@ -1363,7 +1545,7 @@ function hasChatGptCredential(auth) {
 		"id_token"
 	].some((key) => typeof tokens?.[key] === "string" && Boolean(tokens[key]));
 }
-function hasTrustedOpenAiAuth(session, env = process.env) {
+function openAiAuthScope(session, env = process.env) {
 	if (!session || hasApiKeyCredential(env)) return false;
 	try {
 		const auth = record$2(JSON.parse(fs.readFileSync(path.join(getCodexHome(env), "auth.json"), "utf8")));
@@ -1373,15 +1555,33 @@ function hasTrustedOpenAiAuth(session, env = process.env) {
 	}
 	try {
 		const configPath = path.join(getCodexHome(env), "config.toml");
-		if (fs.statSync(configPath).mtimeMs > session.startTime.getTime()) return false;
-		const providers = record$2(record$2(parse(fs.readFileSync(configPath, "utf8")))?.model_providers);
+		const stat = fs.statSync(configPath, { throwIfNoEntry: false });
+		const changed = !stat || stat.mtimeMs > session.startTime.getTime();
+		const config = stat ? record$2(parse(fs.readFileSync(configPath, "utf8"))) : null;
+		const providers = record$2(config?.model_providers);
 		const provider = session.modelProvider ? record$2(providers?.[session.modelProvider]) : null;
-		if (session.modelProvider?.toLowerCase() === "openai" && !provider) return true;
+		if (session.modelProvider?.toLowerCase() === "openai" && !provider) {
+			if ([
+				env.OPENAI_BASE_URL,
+				config?.openai_base_url,
+				config?.chatgpt_base_url
+			].some((url) => url != null && (typeof url !== "string" || !isOfficialOpenAIEndpoint(url)))) return false;
+			if (!changed) return "session";
+			return !config?.profile && (!config?.model_provider || config.model_provider === "openai") ? "account" : false;
+		}
 		const baseUrl = typeof provider?.base_url === "string" ? provider.base_url : null;
-		return provider?.requires_openai_auth === true && (!baseUrl || isOfficialOpenAIEndpoint(baseUrl));
+		return !changed && provider?.requires_openai_auth === true && (!baseUrl || isOfficialOpenAIEndpoint(baseUrl)) ? "session" : false;
 	} catch {
 		return false;
 	}
+}
+function resolveUsageAccess(endpoint, session, env = process.env) {
+	const scope = endpoint ? false : openAiAuthScope(session, env);
+	const trust = evaluateUsageTrust(endpoint, scope === "session");
+	return {
+		...trust,
+		accountEndpoint: scope === "account" ? "https://chatgpt.com" : trust.trusted ? trust.effectiveEndpoint : null
+	};
 }
 function collectAuthInfo(planType, session = null, env = process.env, codexProcess = null) {
 	const cacheKey = `${getCodexHome(env)}:${planType ?? ""}:${session?.id ?? codexProcess?.pid ?? ""}:${Boolean(env.OPENAI_API_KEY)}`;
@@ -1529,157 +1729,17 @@ function shellCommand(command, args) {
 
 //#endregion
 //#region package.json
-var version = "0.10.13";
+var version = "0.11.0";
 
 //#endregion
 //#region src/version.ts
 const HUD_VERSION = version;
 
 //#endregion
-//#region src/codex/rate-limits.ts
-function numberValue$1(...values) {
-	for (const value of values) if (typeof value === "number" && Number.isFinite(value)) return value;
-	return null;
-}
-function resetDate(value) {
-	if (typeof value === "number" && Number.isFinite(value)) {
-		const milliseconds = value > 1e10 ? value : value * 1e3;
-		const date = new Date(milliseconds);
-		return Number.isNaN(date.getTime()) ? null : date;
-	}
-	if (typeof value === "string" && value) {
-		const date = new Date(value);
-		return Number.isNaN(date.getTime()) ? null : date;
-	}
-	return null;
-}
-function labelForWindow(window, fallback) {
-	const minutes = numberValue$1(window.window_minutes);
-	if (minutes === null) return fallback;
-	if (minutes % 10080 === 0) return `${minutes / 10080}w`;
-	if (minutes % 1440 === 0) return `${minutes / 1440}d`;
-	if (minutes % 60 === 0) return `${minutes / 60}h`;
-	return `${minutes}m`;
-}
-function normalizeWindow(value, fallbackLabel, individual = false) {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-	const window = value;
-	const rawPercent = individual ? numberValue$1(typeof window.remaining_percent === "number" ? 100 - window.remaining_percent : null, window.used_percent, window.used_percentage, window.utilization) : numberValue$1(window.used_percent, window.used_percentage, window.utilization);
-	const percent = rawPercent === null ? null : Math.min(100, Math.max(0, rawPercent));
-	const observedAt = resetDate(window.hud_observed_at);
-	return {
-		...observedAt ? { observedAt } : {},
-		label: labelForWindow(window, fallbackLabel),
-		percent,
-		resetAt: resetDate(window.resets_at ?? window.reset_at),
-		windowMinutes: numberValue$1(window.window_minutes)
-	};
-}
-function normalizeRateLimits(raw) {
-	if (!raw) return null;
-	const credits = raw.credits && typeof raw.credits === "object" ? raw.credits : null;
-	const rawBalance = credits && typeof credits.balance === "string" ? credits.balance.trim() : "";
-	const balance = credits && rawBalance && !(credits.has_credits === false && rawBalance === "0") ? rawBalance : null;
-	const usage = {
-		primary: normalizeWindow(raw.primary, "limit"),
-		secondary: normalizeWindow(raw.secondary, "limit"),
-		individual: normalizeWindow(raw.individual_limit, "spend", true),
-		planType: typeof raw.plan_type === "string" ? raw.plan_type : null,
-		balanceLabel: balance,
-		limitReachedType: typeof raw.rate_limit_reached_type === "string" ? raw.rate_limit_reached_type : raw.spend_control_reached === true ? "spend_control_reached" : null
-	};
-	return usage.primary || usage.secondary || usage.individual || usage.planType || usage.balanceLabel || usage.limitReachedType ? usage : null;
-}
-/**
-* Normalize only the account-wide Codex quota. Newer Codex builds also emit
-* named, model-specific limits (for example `codex_bengalfox`) through the
-* same field; those must not replace the ChatGPT account windows in the HUD.
-* Older rollout contracts had no limit id, so an absent id remains valid.
-*/
-function normalizeAccountRateLimits(raw) {
-	const limitId = typeof raw?.limit_id === "string" ? raw.limit_id.trim().toLowerCase() : "";
-	return !limitId || limitId === "codex" ? normalizeRateLimits(raw) : null;
-}
-function sameWindow(left, right) {
-	if (left.windowMinutes !== null && left.windowMinutes !== void 0 && right.windowMinutes !== null && right.windowMinutes !== void 0) return left.windowMinutes === right.windowMinutes;
-	if (left.label !== "limit" && right.label !== "limit" && left.label === right.label) return true;
-	return Boolean(left.resetAt && right.resetAt && Math.abs(left.resetAt.getTime() - right.resetAt.getTime()) <= 6e4);
-}
-function mergeWindows(current, observed) {
-	const windows = [current.primary, current.secondary].filter((window) => Boolean(window));
-	for (const window of [observed.primary, observed.secondary]) {
-		if (!window) continue;
-		const index = windows.findIndex((candidate) => sameWindow(candidate, window));
-		if (index >= 0) {
-			const previous = windows[index];
-			if (!previous.observedAt || !window.observedAt || window.observedAt >= previous.observedAt) windows[index] = window;
-		} else windows.push(window);
-	}
-	windows.sort((left, right) => (left.windowMinutes ?? Number.MAX_SAFE_INTEGER) - (right.windowMinutes ?? Number.MAX_SAFE_INTEGER));
-	return [windows[0] ?? null, windows[1] ?? null];
-}
-/** Merge a newer account-wide observation without confusing its window slots. */
-function mergeUsageData(current, observed) {
-	if (!current) return observed;
-	if (!observed) return current;
-	if (current.observedAt && observed.observedAt && current.observedAt > observed.observedAt) return mergeUsageData(observed, current);
-	if (observed.complete) return observed;
-	const [primary, secondary] = mergeWindows(current, observed);
-	return {
-		...observed.observedAt ? {
-			observedAt: observed.observedAt,
-			source: observed.source
-		} : {},
-		primary,
-		secondary,
-		individual: current.individual?.observedAt && observed.individual?.observedAt && current.individual.observedAt > observed.individual.observedAt ? current.individual : observed.individual ?? current.individual,
-		planType: observed.planType ?? current.planType,
-		balanceLabel: observed.balanceLabel ?? current.balanceLabel,
-		limitReachedType: observed.limitReachedType ?? current.limitReachedType
-	};
-}
-function observeUsage(usage, observedAt, source) {
-	if (!usage || !observedAt) return usage;
-	const stamp = (window) => window ? {
-		...window,
-		observedAt: window.observedAt ?? observedAt
-	} : null;
-	return {
-		...usage,
-		observedAt,
-		source,
-		primary: stamp(usage.primary),
-		secondary: stamp(usage.secondary),
-		individual: stamp(usage.individual)
-	};
-}
-function evaluateUsageTrust(endpoint, trustedOpenAiAuth) {
-	if (isOfficialOpenAIEndpoint(endpoint)) return {
-		trusted: true,
-		reason: "official-endpoint",
-		effectiveEndpoint: endpoint
-	};
-	if (endpoint) return {
-		trusted: false,
-		reason: "untrusted-endpoint",
-		effectiveEndpoint: endpoint
-	};
-	if (trustedOpenAiAuth) return {
-		trusted: true,
-		reason: "chatgpt-auth",
-		effectiveEndpoint: "https://chatgpt.com"
-	};
-	return {
-		trusted: false,
-		reason: "endpoint-unknown",
-		effectiveEndpoint: null
-	};
-}
-
-//#endregion
 //#region src/codex/account-usage.ts
 const ACCOUNT_USAGE_REFRESH_MS = 6e4;
-const ACCOUNT_USAGE_TIMEOUT_MS = 1e4;
+const ACCOUNT_USAGE_TIMEOUT_MS = 45e3;
+const READER_LEASE_MS = 5e4;
 const MAX_RESPONSE_BYTES$1 = 256 * 1024;
 const localAttempts = /* @__PURE__ */ new Map();
 function record$1(value) {
@@ -1956,7 +2016,7 @@ async function refreshAccountUsage(endpoint, env = process.env) {
 				recursive: true,
 				mode: 448
 			});
-			if (fs.existsSync(lock) && Date.now() - fs.statSync(lock).mtimeMs > 1e4 * 3) fs.rmdirSync(lock);
+			if (fs.existsSync(lock) && Date.now() - fs.statSync(lock).mtimeMs >= READER_LEASE_MS) fs.rmdirSync(lock);
 			fs.mkdirSync(lock, { mode: 448 });
 			ownsLock = true;
 			lockInode = fs.statSync(lock).ino;
@@ -1972,7 +2032,7 @@ async function refreshAccountUsage(endpoint, env = process.env) {
 			const limits = await queryAccountRateLimits(env, context.accountId);
 			const current = accountContext(endpoint, env);
 			if (current?.key !== context.key) return status(current);
-			if (!stillOwnsLock() || Date.now() - attemptedAt > 1e4 * 2) return status(context);
+			if (!stillOwnsLock() || Date.now() - attemptedAt >= READER_LEASE_MS) return status(context);
 			writeStored(context, {
 				...previous,
 				version: 1,
@@ -2003,6 +2063,9 @@ async function refreshAccountUsage(endpoint, env = process.env) {
 	pending.set(context.file, promise);
 	return promise;
 }
+function inspectAccountUsage(endpoint, env = process.env) {
+	return status(accountContext(endpoint, env));
+}
 function readCachedAccountUsage(endpoint, env = process.env, onRefresh) {
 	const context = accountContext(endpoint, env);
 	const current = status(context);
@@ -2011,7 +2074,12 @@ function readCachedAccountUsage(endpoint, env = process.env, onRefresh) {
 	});
 	return current;
 }
-function selectAccountUsage(rollout, logged, account) {
+function selectAccountUsage(rollout, logged, account, access) {
+	if (access && !access.trusted) {
+		if (!access.accountEndpoint || !account?.enabled) return null;
+		rollout = null;
+		logged = null;
+	}
 	let usage = mergeUsageData(account?.enabled ? rollout?.observedAt && rollout.observedAt.getTime() >= account.authModifiedAt ? rollout : null : rollout, account?.enabled ? account.usage : logged);
 	if (usage && account?.failed) usage = {
 		...usage,
@@ -3474,6 +3542,9 @@ function findActiveSession(options) {
 
 //#endregion
 //#region src/runtime/session-binding.ts
+const BINDING_FILE_PATTERN = /^[0-9a-f]{12}-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.json$/;
+const SESSION_ID = /^[\w-]{1,128}$/;
+const RECHECK_SESSION_MS = 5e3;
 const DISCOVERY_TIMEOUT_MS = 1e4;
 const LATE_DISCOVERY_GRACE_MS = 2e4;
 const LOCK_STALE_MS = 3e4;
@@ -3486,65 +3557,246 @@ function normalizedPath(value) {
 	}
 	return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
+function isRootInProject(candidate, cwd) {
+	return candidate && !isSubagentSource(candidate.source) && !candidate.parentThreadId && !candidate.agentPath && normalizedPath(candidate.cwd) === normalizedPath(cwd);
+}
 function rootSessions(cwd, codexHome = getCodexHome()) {
-	const normalizedCwd = normalizedPath(cwd);
-	return listSessionCandidates(codexHome).filter((candidate) => !isSubagentSource(candidate.source)).filter((candidate) => normalizedPath(candidate.cwd) === normalizedCwd);
+	return listSessionCandidates(codexHome).filter((candidate) => isRootInProject(candidate, cwd));
 }
 function findRootSessionById(cwd, sessionId, codexHome = getCodexHome()) {
-	return rootSessions(cwd, codexHome).find((candidate) => candidate.sessionId === sessionId) ?? null;
-}
-async function waitForRootSessionById(cwd, sessionId, codexHome = getCodexHome(), signal) {
-	while (true) {
-		if (signal?.aborted) return null;
-		const session = findRootSessionById(cwd, sessionId, codexHome);
-		if (session) return session.path;
-		await delay(250, signal);
-	}
+	const candidates = rootSessions(cwd, codexHome).filter((candidate) => candidate.sessionId === sessionId);
+	return candidates.length === 1 ? candidates[0] : null;
 }
 function snapshotRootSessions(cwd, codexHome = getCodexHome()) {
 	return new Map(rootSessions(cwd, codexHome).map((candidate) => [candidate.path, candidate.mtimeMs]));
 }
 function findNewRootSession(cwd, snapshot, codexHome = getCodexHome(), allowModified = false, startWindow) {
-	return rootSessions(cwd, codexHome).filter((candidate) => !snapshot.has(candidate.path) || allowModified && candidate.mtimeMs > (snapshot.get(candidate.path) ?? 0)).filter((candidate) => !startWindow || candidate.startTime.getTime() >= startWindow.after && candidate.startTime.getTime() < startWindow.before).sort((left, right) => {
-		const leftIsNew = !snapshot.has(left.path);
-		if (leftIsNew !== !snapshot.has(right.path)) return leftIsNew ? -1 : 1;
-		return left.startTime.getTime() - right.startTime.getTime();
-	})[0] ?? null;
+	const candidates = rootSessions(cwd, codexHome).filter((candidate) => !snapshot.has(candidate.path) || allowModified && candidate.mtimeMs > (snapshot.get(candidate.path) ?? 0)).filter((candidate) => !startWindow || candidate.startTime.getTime() >= startWindow.after && candidate.startTime.getTime() < startWindow.before);
+	return candidates.length === 1 ? candidates[0] : null;
 }
 function createSessionBindingPath(cwd, env = process.env) {
 	const digest = createHash("sha1").update(normalizedPath(cwd)).digest("hex").slice(0, 12);
 	return path.join(getHudStateDirectory(env), "bindings", `${digest}-${randomUUID()}.json`);
 }
-/**
-* Written once right after Codex is spawned so the HUD can identify the process
-* before Codex creates a rollout, then again with the rollout once it appears.
-*/
-function writeSessionBinding(bindingPath, rolloutPath, codexPid) {
+function object(value) {
+	return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+function pid(value) {
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+function identity(value) {
+	const record = object(value);
+	if (record && pid(record.pid) && typeof record.birth === "string" && /^\d+(?::\d+)?$/.test(record.birth)) return {
+		pid: record.pid,
+		birth: record.birth
+	};
+}
+function readSessionBinding(bindingPath) {
+	try {
+		const stat = fs.lstatSync(bindingPath);
+		if (!stat.isFile() || stat.size > 16 * 1024 || process.getuid && stat.uid !== process.getuid()) return null;
+		const value = object(JSON.parse(fs.readFileSync(bindingPath, "utf8")));
+		if (!value) return null;
+		const binding = {
+			rolloutPath: typeof value.rolloutPath === "string" && path.isAbsolute(value.rolloutPath) ? value.rolloutPath : null,
+			codexPid: pid(value.codexPid) ? value.codexPid : null
+		};
+		if (value.version === 2) {
+			const owner = identity(value.owner);
+			const codex = identity(value.codex);
+			if (!owner || !codex || codex.pid !== binding.codexPid || typeof value.cwd !== "string" || !path.isAbsolute(value.cwd)) return null;
+			binding.owner = owner;
+			binding.codex = codex;
+			binding.cwd = value.cwd;
+			const thread = object(value.thread);
+			if (thread && typeof thread.id === "string" && SESSION_ID.test(thread.id) && (thread.source === "resume" || thread.source === "manual" || thread.source === "process" || thread.source === "launch" || thread.source === "legacy") && typeof thread.confirmedAt === "number" && Number.isFinite(thread.confirmedAt)) binding.thread = {
+				id: thread.id,
+				source: thread.source,
+				confirmedAt: thread.confirmedAt
+			};
+		} else if (value.version !== void 0) return null;
+		return binding;
+	} catch {
+		return null;
+	}
+}
+function writeSessionBinding(bindingPath, binding) {
 	fs.mkdirSync(path.dirname(bindingPath), {
 		recursive: true,
 		mode: 448
 	});
-	const temporaryPath = `${bindingPath}.${process.pid}.tmp`;
-	const payload = {
-		...rolloutPath ? { rolloutPath } : {},
-		...codexPid ? { codexPid } : {}
-	};
-	fs.writeFileSync(temporaryPath, `${JSON.stringify(payload)}\n`, { mode: 384 });
-	fs.renameSync(temporaryPath, bindingPath);
-}
-function readSessionBinding(bindingPath) {
+	const temporaryPath = `${bindingPath}.${process.pid}.${randomUUID()}.tmp`;
+	const payload = binding.owner && binding.codex ? {
+		version: 2,
+		...binding
+	} : binding;
 	try {
-		const value = JSON.parse(fs.readFileSync(bindingPath, "utf8"));
-		return {
-			rolloutPath: typeof value.rolloutPath === "string" && fs.existsSync(value.rolloutPath) ? value.rolloutPath : null,
-			codexPid: typeof value.codexPid === "number" && Number.isInteger(value.codexPid) ? value.codexPid : null
-		};
-	} catch {
-		return {
-			rolloutPath: null,
-			codexPid: null
-		};
+		fs.writeFileSync(temporaryPath, `${JSON.stringify(payload)}\n`, {
+			mode: 384,
+			flag: "wx"
+		});
+		fs.renameSync(temporaryPath, bindingPath);
+	} finally {
+		fs.rmSync(temporaryPath, { force: true });
 	}
+}
+function updateSessionBinding(bindingPath, expected, binding) {
+	const lock = `${bindingPath}.lock`;
+	try {
+		fs.mkdirSync(lock, { mode: 448 });
+	} catch {
+		return false;
+	}
+	try {
+		if (JSON.stringify(readSessionBinding(bindingPath)) !== JSON.stringify(expected)) return false;
+		writeSessionBinding(bindingPath, binding);
+		return true;
+	} finally {
+		fs.rmdirSync(lock);
+	}
+}
+function verifiedBindingProcess(binding, table) {
+	if (!binding.codex || !binding.owner || !table) return {
+		reason: "process-unverified",
+		live: null
+	};
+	const child = table.get(binding.codex.pid);
+	const owner = table.get(binding.owner.pid);
+	if (!child || !owner) return {
+		reason: !child && processAbsent(binding.codex.pid) || !owner && processAbsent(binding.owner.pid) ? "process-exited" : "process-unverified",
+		live: null
+	};
+	if (!isSameProcess(binding.codex, child) || !isSameProcess(binding.owner, owner) || child.parentPid !== owner.pid) return {
+		reason: "process-replaced",
+		live: null
+	};
+	return {
+		reason: "bound",
+		live: child
+	};
+}
+function claimedByAnotherWindow(bindingPath, sessionId, cwd, env) {
+	const directory = path.join(getHudStateDirectory(env), "bindings");
+	try {
+		for (const name of fs.readdirSync(directory)) {
+			if (!BINDING_FILE_PATTERN.test(name)) continue;
+			const other = path.join(directory, name);
+			if (path.resolve(other) === path.resolve(bindingPath)) continue;
+			const binding = readSessionBinding(other);
+			if (!binding?.codexPid) continue;
+			if (!binding.owner && binding.rolloutPath) {
+				const previous = readSessionCandidate(binding.rolloutPath);
+				const filenameId = path.basename(binding.rolloutPath).match(/-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$/i)?.[1];
+				if (previous ? previous.sessionId !== sessionId || !isRootInProject(previous, cwd) : filenameId !== sessionId) continue;
+				const stat = fs.lstatSync(other, { throwIfNoEntry: false });
+				const live = readProcessTable([binding.codexPid])?.get(binding.codexPid);
+				if (stat && !processAbsent(binding.codexPid) && (!live || live.startedAt <= stat.mtimeMs)) return true;
+				continue;
+			}
+			if (!binding.thread || binding.thread.id !== sessionId || binding.cwd !== cwd || !binding.codex || !binding.owner) continue;
+			const { reason } = verifiedBindingProcess(binding, readProcessTable([binding.codex.pid, binding.owner.pid]));
+			if (reason !== "process-exited" && reason !== "process-replaced") return true;
+		}
+	} catch (error) {
+		return error.code !== "ENOENT";
+	}
+	return false;
+}
+function createLiveBindingResolver(bindingPath, cwd, env = process.env) {
+	cwd = normalizedPath(cwd);
+	let lastVerified = null;
+	let lastCheckedAt = Number.NEGATIVE_INFINITY;
+	let lastEvidence = null;
+	let lastCodexBirth;
+	return (options = {}) => {
+		const stored = readSessionBinding(bindingPath);
+		let binding = stored?.owner ? stored : options.recover ?? (!stored ? lastVerified : null);
+		if (!binding) return {
+			reason: stored ? "process-unverified" : "binding-missing",
+			binding: stored,
+			process: null,
+			rolloutPath: null
+		};
+		if (binding.cwd !== cwd) return {
+			reason: "project-mismatch",
+			binding,
+			process: null,
+			rolloutPath: null
+		};
+		const table = options.table !== void 0 ? options.table : readProcessTable([binding.owner.pid, binding.codex.pid]);
+		const { reason, live } = verifiedBindingProcess(binding, table);
+		if (!live) {
+			lastVerified = null;
+			return {
+				reason,
+				binding,
+				process: null,
+				rolloutPath: null
+			};
+		}
+		lastVerified = binding;
+		const now = options.now ?? Date.now();
+		if (lastCodexBirth !== binding.codex.birth || now - lastCheckedAt >= RECHECK_SESSION_MS) {
+			lastCodexBirth = binding.codex.birth;
+			lastCheckedAt = now;
+			lastEvidence = resolveOwnedProcessSession(live, cwd, env, options.table);
+		}
+		let thread = binding.thread;
+		if (lastEvidence && lastEvidence.status === "confirmed" && (!thread || lastEvidence.source === "tui" && lastEvidence.observedAt > thread.confirmedAt && lastEvidence.sessionId !== thread.id)) {
+			if (claimedByAnotherWindow(bindingPath, lastEvidence.sessionId, cwd, env)) return {
+				reason: "thread-in-other-window",
+				binding,
+				process: live,
+				rolloutPath: null
+			};
+			thread = {
+				id: lastEvidence.sessionId,
+				source: "process",
+				confirmedAt: lastEvidence.observedAt
+			};
+			binding = {
+				...binding,
+				rolloutPath: lastEvidence.rolloutPath,
+				thread
+			};
+		}
+		if (!thread) {
+			if (options.write && binding !== stored) updateSessionBinding(bindingPath, stored, binding);
+			return {
+				reason: lastEvidence?.status === "ambiguous" ? "thread-ambiguous" : "thread-unverified",
+				binding,
+				process: live,
+				rolloutPath: null
+			};
+		}
+		const supplied = binding.rolloutPath ? readSessionCandidate(binding.rolloutPath) : null;
+		const rollout = (supplied?.sessionId === thread.id && isRootInProject(supplied, cwd) ? supplied : null) ?? findRootSessionById(cwd, thread.id, getCodexHome(env));
+		if (rollout && claimedByAnotherWindow(bindingPath, thread.id, cwd, env)) return {
+			reason: "thread-in-other-window",
+			binding,
+			process: live,
+			rolloutPath: null
+		};
+		if (options.write && (binding !== stored || (rollout?.path ?? null) !== binding.rolloutPath)) {
+			const updated = {
+				...binding,
+				rolloutPath: rollout?.path ?? null
+			};
+			if (updateSessionBinding(bindingPath, stored, updated)) lastVerified = updated;
+			else return {
+				reason: "thread-unverified",
+				binding: readSessionBinding(bindingPath),
+				process: live,
+				rolloutPath: null
+			};
+		}
+		return {
+			reason: rollout ? "bound" : "rollout-missing",
+			binding,
+			process: live,
+			rolloutPath: rollout?.path ?? null
+		};
+	};
 }
 /** Observe other managed windows without using cwd as proof of ownership. */
 function sessionClaimGuard(cwd, bindingPath, env = process.env) {
@@ -3559,17 +3811,16 @@ function sessionClaimGuard(cwd, bindingPath, env = process.env) {
 			return !competingLaunchObserved && error.code === "ENOENT";
 		}
 		let claimedByOther = false;
+		const proposedId = rolloutPath ? readSessionCandidate(rolloutPath)?.sessionId : null;
 		for (const entry of entries) {
 			const otherPath = path.join(directory, entry);
 			if (path.resolve(otherPath) === path.resolve(bindingPath)) continue;
 			const other = readSessionBinding(otherPath);
-			if (rolloutPath && other.rolloutPath && normalizedPath(other.rolloutPath) === normalizedPath(rolloutPath)) claimedByOther = true;
-			if (!other.rolloutPath && other.codexPid && other.codexPid > 0) try {
-				process.kill(other.codexPid, 0);
-				competingLaunchObserved = true;
-			} catch (error) {
-				if (error.code !== "ESRCH") competingLaunchObserved = true;
-			}
+			if (!other?.codexPid) continue;
+			const reason = verifiedBindingProcess(other, readProcessTable([other.codexPid, ...other.owner ? [other.owner.pid] : []])).reason;
+			if (reason === "process-exited" || reason === "process-replaced" || processAbsent(other.codexPid)) continue;
+			if (!other.thread && (!other.rolloutPath || !fs.existsSync(other.rolloutPath))) competingLaunchObserved = true;
+			if (proposedId && other.thread?.id === proposedId || rolloutPath && other.rolloutPath && normalizedPath(other.rolloutPath) === normalizedPath(rolloutPath)) claimedByOther = true;
 		}
 		return !competingLaunchObserved && !claimedByOther;
 	};
@@ -3633,6 +3884,731 @@ async function waitForNewRootSession(cwd, snapshot, codexHome = getCodexHome(), 
 		await delay(startWindow ? 250 : 25, signal);
 	} while (Date.now() < deadline);
 	return null;
+}
+
+//#endregion
+//#region src/runtime/pane-size.ts
+const INITIAL_HUD_PANE_HEIGHT = 5;
+const CMUX_RESIZE_POINTS_PER_ROW = 20;
+const CMUX_MANUAL_RESIZE_TOLERANCE_ROWS = 1.5;
+const defaultCmuxRunner = (args) => {
+	const result = spawnSync("cmux", args, {
+		encoding: "utf8",
+		stdio: [
+			"ignore",
+			"pipe",
+			"ignore"
+		],
+		timeout: 1500
+	});
+	return {
+		status: result.status,
+		stdout: typeof result.stdout === "string" ? result.stdout : void 0
+	};
+};
+function viewportRenderHeight(maximum, rows) {
+	const safeMaximum = Math.max(1, Math.round(maximum));
+	if (!rows || !Number.isFinite(rows)) return safeMaximum;
+	return Math.min(safeMaximum, Math.max(1, Math.floor(rows)));
+}
+function hudRenderHeight(maximum, rows, constrainToViewport) {
+	const safeMaximum = Math.max(1, Math.round(maximum));
+	return constrainToViewport ? viewportRenderHeight(safeMaximum, rows) : safeMaximum;
+}
+function desiredPaneHeight(lineCount, maximum, minimum = 5) {
+	return Math.min(Math.max(minimum, Math.round(maximum)), Math.max(minimum, Math.round(lineCount)));
+}
+function resizeHudPane(paneId, desiredHeight, previousHeight, runner = (args) => ({ status: spawnSync("tmux", args, { stdio: "ignore" }).status })) {
+	if (!paneId) return null;
+	if (previousHeight === desiredHeight) return previousHeight;
+	return runner([
+		"resize-pane",
+		"-t",
+		paneId,
+		"-y",
+		String(desiredHeight)
+	]).status === 0 ? desiredHeight : previousHeight;
+}
+function readCmuxPaneGeometry(workspaceId, paneId, runner = defaultCmuxRunner) {
+	if (!workspaceId || !paneId) return null;
+	const result = runner([
+		"--json",
+		"--id-format",
+		"both",
+		"list-panes",
+		"--workspace",
+		workspaceId
+	]);
+	if (result.status !== 0 || !result.stdout) return null;
+	try {
+		const payload = JSON.parse(result.stdout);
+		const containerHeightPoints = Number(payload.container_frame?.height);
+		const pane = Array.isArray(payload.panes) ? payload.panes.find((entry) => entry?.id === paneId) : void 0;
+		const rows = Number(pane?.rows);
+		const heightPoints = Number(pane?.pixel_frame?.height);
+		if (!pane || !Number.isFinite(rows) || rows <= 0 || !Number.isFinite(heightPoints) || heightPoints <= 0 || !Number.isFinite(containerHeightPoints) || containerHeightPoints <= 0) return null;
+		return {
+			rows,
+			heightPoints,
+			containerHeightPoints,
+			pointsPerRow: Math.min(40, Math.max(12, heightPoints / rows))
+		};
+	} catch {
+		return null;
+	}
+}
+function resizeCmuxPane(paneId, sourcePaneId, workspaceId, desiredHeight, currentRows, previousHeight, runner = defaultCmuxRunner) {
+	if (!paneId || !sourcePaneId || !workspaceId) return {
+		height: null,
+		issued: false,
+		fraction: null
+	};
+	if (previousHeight === desiredHeight) return {
+		height: previousHeight,
+		issued: false,
+		fraction: null
+	};
+	const geometry = readCmuxPaneGeometry(workspaceId, paneId, runner);
+	const rows = geometry?.rows ?? (currentRows && Number.isFinite(currentRows) ? Math.floor(currentRows) : null);
+	if (!rows) return {
+		height: null,
+		issued: false,
+		fraction: null
+	};
+	const delta = Math.round(desiredHeight) - rows;
+	if (delta === 0) return {
+		height: desiredHeight,
+		issued: false,
+		fraction: null
+	};
+	const growing = delta > 0;
+	const amount = Math.max(1, Math.round(Math.abs(delta) * (geometry?.pointsPerRow ?? 20)));
+	if (runner([
+		"resize-pane",
+		"--workspace",
+		workspaceId,
+		"--pane",
+		growing ? paneId : sourcePaneId,
+		growing ? "-U" : "-D",
+		"--amount",
+		String(amount)
+	]).status !== 0) return {
+		height: previousHeight,
+		issued: false,
+		fraction: null
+	};
+	const after = readCmuxPaneGeometry(workspaceId, paneId, runner);
+	return {
+		height: desiredHeight,
+		issued: true,
+		fraction: after ? after.heightPoints / after.containerHeightPoints : null
+	};
+}
+function settleCmuxPaneHeight(currentRows, managedHeight, selfFraction, geometry) {
+	if (geometry && selfFraction !== null) {
+		const expectedPoints = selfFraction * geometry.containerHeightPoints;
+		const tolerancePoints = geometry.pointsPerRow * CMUX_MANUAL_RESIZE_TOLERANCE_ROWS;
+		if (Math.abs(geometry.heightPoints - expectedPoints) > tolerancePoints) return {
+			height: managedHeight,
+			manual: true
+		};
+	}
+	if (currentRows && Number.isFinite(currentRows)) return {
+		height: Math.floor(currentRows),
+		manual: false
+	};
+	return {
+		height: managedHeight,
+		manual: false
+	};
+}
+
+//#endregion
+//#region src/runtime/tmux.ts
+function createTmuxRunner(env = process.env, socketPath = null) {
+	return { run(args, stdio = "pipe") {
+		return spawnSync("tmux", socketPath ? [
+			"-S",
+			socketPath,
+			...args
+		] : args, {
+			encoding: "utf8",
+			env,
+			timeout: stdio === "pipe" ? 1e3 : void 0,
+			stdio: stdio === "inherit" ? "inherit" : [
+				"ignore",
+				"pipe",
+				"pipe"
+			]
+		});
+	} };
+}
+function createPrivateTmuxSocketPath(env = process.env) {
+	const directory = path.join(getHudStateDirectory(env), "tmux");
+	fs.mkdirSync(directory, {
+		recursive: true,
+		mode: 448
+	});
+	return path.join(directory, `${randomUUID().slice(0, 12)}.sock`);
+}
+function tmuxSessionName(cwd, launchIdentity = "") {
+	const base = path.basename(cwd).replace(/[^\w-]+/g, "-").replace(/^-|-$/g, "") || "project";
+	const digest = createHash("sha1").update(path.resolve(cwd)).digest("hex").slice(0, 8);
+	const launch = launchIdentity ? `-${createHash("sha1").update(launchIdentity).digest("hex").slice(0, 6)}` : "";
+	return `codex-hud-${base.slice(0, 30)}-${digest}${launch}`;
+}
+function ensureSuccess(result, action) {
+	if (result.status !== 0) throw new Error(`${action} failed: ${result.stderr || `exit ${String(result.status)}`}`);
+}
+function renderCommand(options) {
+	const args = [
+		"--max-old-space-size=64",
+		"--max-semi-space-size=2",
+		options.renderCliPath,
+		"--cwd",
+		options.cwd,
+		"--launched-after",
+		options.launchedAfter.toISOString(),
+		"--session-binding",
+		options.bindingPath,
+		"--max-height",
+		String(options.height)
+	];
+	if (options.sessionPath) args.push("--session", options.sessionPath);
+	if (options.allowModifiedSession) args.push("--allow-modified-session");
+	return shellCommand(process.execPath, args);
+}
+function launchInsideTmux(options, runner = createTmuxRunner(options.env)) {
+	const targetPane = options.env?.TMUX_PANE ?? process.env.TMUX_PANE;
+	const splitArgs = [
+		"split-window",
+		"-v",
+		"-l",
+		String(Math.min(5, options.height)),
+		"-d",
+		"-P",
+		"-F",
+		"#{pane_id}"
+	];
+	if (targetPane) splitArgs.push("-t", targetPane);
+	splitArgs.push(renderCommand(options));
+	const split = runner.run(splitArgs);
+	ensureSuccess(split, "tmux split-window");
+	return {
+		sessionName: null,
+		hudPaneId: split.stdout.trim() || null,
+		socketPath: null,
+		exitCode: 0
+	};
+}
+function launchNewTmuxSession(options, runner = createTmuxRunner(options.env, options.socketPath ?? null)) {
+	const sessionName = tmuxSessionName(options.cwd, `${options.launchedAfter.toISOString()}:${process.pid}`);
+	const internalCommand = shellCommand(process.execPath, [
+		options.cliPath,
+		"__run-codex",
+		"--tmux-session",
+		sessionName,
+		"--cwd",
+		options.cwd,
+		"--session-binding",
+		options.bindingPath,
+		...!options.detached ? ["--wait-for-client"] : [],
+		"--",
+		...options.codexArgs
+	]);
+	if (!options.socketPath) {
+		if (runner.run([
+			"has-session",
+			"-t",
+			sessionName
+		]).status === 0) runner.run([
+			"kill-session",
+			"-t",
+			sessionName
+		]);
+	}
+	const created = runner.run([
+		...options.socketPath ? ["-f", os.devNull] : [],
+		"new-session",
+		"-d",
+		"-P",
+		"-F",
+		"#{pane_id}",
+		"-s",
+		sessionName,
+		"-c",
+		options.cwd,
+		internalCommand
+	]);
+	ensureSuccess(created, "tmux new-session");
+	const codexPane = created.stdout.trim();
+	if (!options.detached) try {
+		ensureSuccess(runner.run([
+			"set-option",
+			"-p",
+			"-t",
+			codexPane,
+			"remain-on-exit",
+			"on"
+		]), "tmux retain Codex pane");
+		ensureSuccess(runner.run([
+			"set-hook",
+			"-p",
+			"-t",
+			codexPane,
+			"pane-died",
+			`detach-client -s ${sessionName}`
+		]), "tmux register Codex exit hook");
+	} catch (error) {
+		runner.run([
+			"kill-session",
+			"-t",
+			sessionName
+		]);
+		throw error;
+	}
+	runner.run([
+		"set-option",
+		"-t",
+		sessionName,
+		"pane-border-status",
+		"off"
+	]);
+	runner.run([
+		"set-option",
+		"-t",
+		sessionName,
+		"status",
+		"off"
+	]);
+	runner.run([
+		"set-option",
+		"-t",
+		sessionName,
+		"mouse",
+		"on"
+	]);
+	runner.run([
+		"set-option",
+		"-t",
+		sessionName,
+		"prefix",
+		"None"
+	]);
+	runner.run([
+		"set-option",
+		"-t",
+		sessionName,
+		"prefix2",
+		"None"
+	]);
+	runner.run([
+		"set-option",
+		"-s",
+		"focus-events",
+		"on"
+	]);
+	runner.run([
+		"set-option",
+		"-s",
+		"extended-keys",
+		"on"
+	]);
+	runner.run([
+		"set-option",
+		"-s",
+		"set-clipboard",
+		"external"
+	]);
+	runner.run([
+		"set-window-option",
+		"-t",
+		`${sessionName}:0`,
+		"allow-passthrough",
+		"on"
+	]);
+	const split = runner.run([
+		"split-window",
+		"-t",
+		`${sessionName}:0`,
+		"-v",
+		"-l",
+		String(Math.min(5, options.height)),
+		"-d",
+		"-c",
+		options.cwd,
+		"-P",
+		"-F",
+		"#{pane_id}",
+		renderCommand(options)
+	]);
+	if (split.status !== 0) {
+		runner.run([
+			"kill-session",
+			"-t",
+			sessionName
+		]);
+		ensureSuccess(split, "tmux split-window");
+	}
+	const hudPaneId = split.stdout.trim() || null;
+	if (hudPaneId) runner.run([
+		"bind-key",
+		"-T",
+		"root",
+		"F12",
+		"if-shell",
+		"-F",
+		`#{==:#{pane_id},${hudPaneId}}`,
+		`select-pane -t ${sessionName}:0.0`,
+		`select-pane -t ${hudPaneId}`
+	]);
+	runner.run([
+		"select-pane",
+		"-t",
+		`${sessionName}:0.0`
+	]);
+	if (!options.detached) {
+		const attached = runner.run([
+			"attach-session",
+			"-t",
+			sessionName
+		], "inherit");
+		const pane = runner.run([
+			"display-message",
+			"-p",
+			"-t",
+			codexPane,
+			"#{pane_dead}:#{pane_dead_status}"
+		]);
+		const dead = pane.status === 0 && pane.stdout.trim().match(/^1:(\d*)$/);
+		const codexExitCode = dead ? Number.parseInt(dead[1] || "1", 10) : void 0;
+		if (dead || attached.status !== 0) {
+			if (runner.run([
+				"kill-session",
+				"-t",
+				sessionName
+			]).status === 0 && options.socketPath) try {
+				fs.rmSync(options.socketPath, { force: true });
+			} catch {}
+		}
+		return {
+			sessionName,
+			hudPaneId,
+			socketPath: options.socketPath ?? null,
+			exitCode: codexExitCode ?? attached.status ?? 1,
+			codexExitCode
+		};
+	}
+	return {
+		sessionName,
+		hudPaneId,
+		socketPath: options.socketPath ?? null,
+		exitCode: 0
+	};
+}
+
+//#endregion
+//#region src/runtime/managed-windows.ts
+const SOCKET_FILE_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{3}\.sock$/;
+const STALE_AGE_MS = 5 * 6e4;
+const PANE_FORMAT = "#{pane_id}	#{window_id}	#{pid}	#{pane_pid}	#{pane_dead}	#{pane_start_command}";
+function namedFiles(directory, pattern) {
+	try {
+		return fs.readdirSync(directory).filter((name) => pattern.test(name)).map((name) => path.join(directory, name));
+	} catch {
+		return [];
+	}
+}
+function ownedStat(file) {
+	try {
+		const stat = fs.lstatSync(file);
+		return !process.getuid || stat.uid === process.getuid() ? stat : null;
+	} catch {
+		return null;
+	}
+}
+function sameFile(file, before) {
+	const after = ownedStat(file);
+	return after?.dev === before.dev && after.ino === before.ino && after.mtimeMs === before.mtimeMs;
+}
+function processId(value) {
+	return value && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : 0;
+}
+function parsePane(row) {
+	const [id, window, server, pane, dead, command, ...extra] = row.split("	");
+	const serverPid = processId(server);
+	const pid = processId(pane);
+	if (!id || !/^%\d+$/.test(id) || !window || !/^@\d+$/.test(window) || !serverPid || !pid || dead !== "0" && dead !== "1" || !command || extra.length) return null;
+	return {
+		id,
+		window,
+		serverPid,
+		pid,
+		dead: dead === "1",
+		command
+	};
+}
+function rendererArgs(raw) {
+	if (raw.startsWith("\"") && raw.endsWith("\"")) raw = raw.slice(1, -1).replace(/\\([\\"$\x60])/g, "$1");
+	if (raw.startsWith("exec ")) raw = raw.slice(5);
+	const argumentsPattern = /'[^']*'(?:"'"'[^']*')*/gy;
+	const args = [];
+	let offset = 0;
+	while (offset < raw.length) {
+		argumentsPattern.lastIndex = offset;
+		const match = argumentsPattern.exec(raw);
+		if (!match) return null;
+		args.push(match[0].slice(1, -1).replaceAll(`'"'"'`, "'"));
+		offset = argumentsPattern.lastIndex;
+		if (offset < raw.length && raw[offset++] !== " ") return null;
+	}
+	return args;
+}
+function managedRenderPath(file, env) {
+	const absolute = path.resolve(file);
+	const managed = [getHudStateDirectory(env), getLegacyStateDirectory(env)].some((directory) => absolute === path.join(directory, "runtime", "render-cli.mjs"));
+	const cache = path.join(getCodexHome(env), "plugins", "cache");
+	const relative = path.relative(cache, absolute);
+	return path.isAbsolute(file) && (managed || !relative.startsWith("..") && /(?:^|\/)codex-hud\/[^/]+\/runtime\/render-cli\.mjs$/.test(relative));
+}
+function parseRenderer(command, env) {
+	const args = rendererArgs(command);
+	if (!args || !path.isAbsolute(args[0] ?? "") || !/^node(?:js)?$/.test(path.basename(args[0])) || args[1] !== "--max-old-space-size=64" || args[2] !== "--max-semi-space-size=2" || !args[3] || !managedRenderPath(args[3], env)) return null;
+	const options = /* @__PURE__ */ new Map();
+	for (let index = 4; index < args.length; index++) {
+		const option = args[index];
+		if (options.has(option)) return null;
+		if (option === "--allow-modified-session") {
+			options.set(option, "");
+			continue;
+		}
+		const value = args[++index];
+		if (![
+			"--cwd",
+			"--session-binding",
+			"--launched-after",
+			"--max-height"
+		].includes(option) || !value) return null;
+		options.set(option, value);
+	}
+	const bindingPath = options.get("--session-binding");
+	const cwd = options.get("--cwd");
+	const launched = options.get("--launched-after");
+	const maxHeight = options.get("--max-height");
+	if (!cwd || !path.isAbsolute(cwd) || /[\r\n\t]/.test(cwd) || !bindingPath || ![getHudStateDirectory(env), getLegacyStateDirectory(env)].some((directory) => path.dirname(bindingPath) === path.join(directory, "bindings")) || !BINDING_FILE_PATTERN.test(path.basename(bindingPath)) || !launched || !Number.isFinite(Date.parse(launched)) || !maxHeight || !/^\d{1,2}$/.test(maxHeight)) return null;
+	return {
+		args,
+		bindingPath,
+		cwd
+	};
+}
+function codexLauncherArgs(command, cwd, bindingPath, env) {
+	const marker = ` --cwd ${cwd} --session-binding ${bindingPath}`;
+	const index = command.indexOf(marker);
+	if (index < 0) return null;
+	const prefix = command.slice(0, index);
+	const launcher = /^\/[^\n]*?\/node(?:js)? (\/[^\n]*\/cli\.mjs) __run-codex(?: --tmux-session codex-hud-[\w-]+)?$/.exec(prefix);
+	if (!launcher || !managedRenderPath(path.join(path.dirname(launcher[1]), "render-cli.mjs"), env)) return null;
+	const tail = command.slice(index + marker.length);
+	const argumentsMatch = /^(?: --wait-for-client)? --(?: |$)(.*)$/.exec(tail);
+	return argumentsMatch ? argumentsMatch[1].split(/ +/).filter(Boolean) : null;
+}
+function pairedLauncher(renderer, siblingPanes, table, env) {
+	const owners = [...table.values()].flatMap((process) => {
+		const args = codexLauncherArgs(process.command, renderer.cwd, renderer.bindingPath, env);
+		return args && siblingPanes.some((pane) => !pane.dead && processDescendsFrom(table, process.pid, pane.pid)) ? [{
+			process,
+			args
+		}] : [];
+	});
+	return owners.length === 1 ? owners[0] : null;
+}
+function recoveryFromPane(renderer, launcher, table) {
+	const { cwd, bindingPath } = renderer;
+	const previous = readSessionBinding(bindingPath);
+	if (previous?.owner) return null;
+	const { process: owner, args: argsForCodex } = launcher;
+	const children = [...table.values()].filter((child) => child.parentPid === owner.pid && /(?:^|[/ ])codex(?:\.js)?(?: |$)/.test(child.command));
+	if (children.length !== 1 || previous?.codexPid && children[0].pid !== previous.codexPid) return null;
+	const child = children[0];
+	const resume = argsForCodex[0] === "resume" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(argsForCodex[1] ?? "") ? argsForCodex[1].toLowerCase() : null;
+	const previousRollout = previous?.rolloutPath ? readSessionCandidate(previous.rolloutPath) : null;
+	const legacyId = previousRollout && isRootInProject(previousRollout, cwd) ? previousRollout.sessionId : previous?.rolloutPath?.match(/-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$/i)?.[1];
+	return {
+		cwd: normalizedPath(cwd),
+		codexPid: child.pid,
+		owner: {
+			pid: owner.pid,
+			birth: owner.birth
+		},
+		codex: {
+			pid: child.pid,
+			birth: child.birth
+		},
+		rolloutPath: previous?.rolloutPath ?? null,
+		thread: resume ? {
+			id: resume,
+			source: "resume",
+			confirmedAt: child.startedAt
+		} : legacyId ? {
+			id: legacyId,
+			source: "legacy",
+			confirmedAt: child.startedAt
+		} : void 0
+	};
+}
+function sockets(env) {
+	const directory = path.join(getHudStateDirectory(env), "tmux");
+	const current = env.TMUX?.match(/^(.*),\d+,\d+$/)?.[1];
+	const discovered = namedFiles(directory, SOCKET_FILE_PATTERN).filter((candidate) => ownedStat(candidate)?.isSocket());
+	return [.../* @__PURE__ */ new Set([
+		...discovered,
+		...current && path.isAbsolute(current) ? [current] : [],
+		null
+	])];
+}
+function listPanes(runner, socket) {
+	const result = runner.run([
+		"list-panes",
+		"-a",
+		"-F",
+		PANE_FORMAT
+	]);
+	return {
+		panes: result.status === 0 ? result.stdout.split("\n").flatMap((line) => {
+			const pane = parsePane(line);
+			return pane ? [pane] : [];
+		}) : [],
+		refused: result.status === 1 && !result.error && socket !== null && (result.stderr.trimEnd() === `no server running on ${socket}` || result.stderr.trimEnd() === `error connecting to ${socket} (Connection refused)`)
+	};
+}
+function inspectTmuxWindows(env = process.env, table = readProcessTable(), targets = sockets(env)) {
+	const windows = [];
+	const deadSockets = [];
+	const seenPanes = /* @__PURE__ */ new Set();
+	for (const socket of targets) {
+		const { panes, refused } = listPanes(createTmuxRunner(env, socket), socket);
+		if (socket && refused) deadSockets.push(socket);
+		for (const pane of panes) {
+			const key = `${pane.serverPid}:${pane.id}`;
+			const renderer = parseRenderer(pane.command, env);
+			if (!renderer || seenPanes.has(key)) continue;
+			seenPanes.add(key);
+			const siblings = panes.filter((candidate) => candidate.id !== pane.id && candidate.window === pane.window);
+			const launcher = table ? pairedLauncher(renderer, siblings, table, env) : null;
+			const recovery = launcher && table ? recoveryFromPane(renderer, launcher, table) : null;
+			const running = table && !pane.dead ? [...table.values()].filter((candidate) => processDescendsFrom(table, candidate.pid, pane.pid) && candidate.command.startsWith(`${renderer.args.slice(0, 4).join(" ")} --cwd ${renderer.cwd} `) && candidate.command.includes(` --session-binding ${renderer.bindingPath} `)) : [];
+			windows.push({
+				...renderer,
+				pane,
+				socket,
+				renderer: running.length === 1 ? running[0] : null,
+				recovery,
+				launcherPid: launcher?.process.pid ?? null
+			});
+		}
+	}
+	return {
+		windows,
+		deadSockets,
+		table
+	};
+}
+function canRefreshTmuxWindow(window, table) {
+	const binding = window.recovery ?? readSessionBinding(window.bindingPath);
+	return Boolean(window.renderer && binding?.owner && window.launcherPid === binding.owner.pid && verifiedBindingProcess(binding, table).live);
+}
+function refreshTmuxWindows(inspection, runtimeDirectory, env = process.env) {
+	let refreshed = 0;
+	let skipped = 0;
+	for (const window of inspection.windows) {
+		const runner = createTmuxRunner(env, window.socket);
+		const checked = inspectTmuxWindows(env, readProcessTable(), [window.socket]);
+		const current = checked.windows.find((candidate) => candidate.pane.id === window.pane.id && candidate.pane.serverPid === window.pane.serverPid && candidate.bindingPath === window.bindingPath);
+		if (!current || !canRefreshTmuxWindow(current, checked.table)) {
+			skipped++;
+			continue;
+		}
+		const target = current.pane.id;
+		const guard = `#{&&:#{==:#{pid},${current.pane.serverPid}},#{==:#{pane_pid},${current.pane.pid}}}`;
+		const args = [...current.args];
+		args[0] = process.execPath;
+		args[3] = path.join(runtimeDirectory, "render-cli.mjs");
+		const command = shellCommand(args[0], args.slice(1));
+		const respawn = shellCommand("respawn-pane", [
+			"-k",
+			"-t",
+			target,
+			"-c",
+			current.cwd,
+			command
+		]);
+		const result = runner.run([
+			"if-shell",
+			"-F",
+			"-t",
+			target,
+			guard,
+			respawn,
+			""
+		]);
+		const after = runner.run([
+			"display-message",
+			"-p",
+			"-t",
+			target,
+			PANE_FORMAT
+		]);
+		const pane = after.status === 0 ? parsePane(after.stdout.trimEnd()) : null;
+		if (result.status === 0 && pane && pane.serverPid === current.pane.serverPid && pane.pid !== current.pane.pid && !pane.dead) refreshed++;
+		else skipped++;
+	}
+	return {
+		refreshed,
+		skipped
+	};
+}
+function reclaimHudState(inspection, env = process.env, now = Date.now()) {
+	let bindings = 0;
+	let sockets = 0;
+	const directory = getHudStateDirectory(env);
+	for (const file of namedFiles(path.join(directory, "bindings"), BINDING_FILE_PATTERN)) {
+		const stat = ownedStat(file);
+		if (!stat?.isFile() || now - stat.mtimeMs < STALE_AGE_MS || inspection.windows.some((window) => window.bindingPath === file)) continue;
+		const binding = readSessionBinding(file);
+		if (!binding?.codexPid) continue;
+		const table = readProcessTable([binding.codexPid, ...binding.owner ? [binding.owner.pid] : []]);
+		const live = table?.get(binding.codexPid);
+		const status = verifiedBindingProcess(binding, table).reason;
+		if ((binding.codex && binding.owner ? status === "process-exited" || status === "process-replaced" : processAbsent(binding.codexPid) || live && live.startedAt > stat.mtimeMs) && sameFile(file, stat)) try {
+			fs.unlinkSync(file);
+			bindings++;
+		} catch {}
+	}
+	for (const file of inspection.deadSockets) {
+		if (path.dirname(file) !== path.join(directory, "tmux") || !SOCKET_FILE_PATTERN.test(path.basename(file))) continue;
+		const stat = ownedStat(file);
+		if (!stat?.isSocket() || now - stat.mtimeMs < STALE_AGE_MS) continue;
+		if (listPanes(createTmuxRunner(env, file), file).refused && sameFile(file, stat)) try {
+			fs.unlinkSync(file);
+			sockets++;
+		} catch {}
+	}
+	return {
+		bindings,
+		sockets
+	};
+}
+function identifyLegacyRendererVersion(window, env = process.env) {
+	if (!window.renderer) return null;
+	const result = createTmuxRunner(env, window.socket).run([
+		"capture-pane",
+		"-p",
+		"-t",
+		window.pane.id
+	]);
+	const versions = result.status === 0 ? [...new Set([...result.stdout.matchAll(/(?:^| {2,})HUD v(\d+\.\d+\.\d+(?:[-+][\w.]+)?)(?=\s|$)/gm)].map((match) => match[1]))] : [];
+	return versions.length === 1 ? versions[0] : null;
 }
 
 //#endregion
@@ -6468,143 +7444,6 @@ function renderHud(ctx) {
 }
 
 //#endregion
-//#region src/runtime/pane-size.ts
-const INITIAL_HUD_PANE_HEIGHT = 5;
-const CMUX_RESIZE_POINTS_PER_ROW = 20;
-const CMUX_MANUAL_RESIZE_TOLERANCE_ROWS = 1.5;
-const defaultCmuxRunner = (args) => {
-	const result = spawnSync("cmux", args, {
-		encoding: "utf8",
-		stdio: [
-			"ignore",
-			"pipe",
-			"ignore"
-		],
-		timeout: 1500
-	});
-	return {
-		status: result.status,
-		stdout: typeof result.stdout === "string" ? result.stdout : void 0
-	};
-};
-function viewportRenderHeight(maximum, rows) {
-	const safeMaximum = Math.max(1, Math.round(maximum));
-	if (!rows || !Number.isFinite(rows)) return safeMaximum;
-	return Math.min(safeMaximum, Math.max(1, Math.floor(rows)));
-}
-function hudRenderHeight(maximum, rows, constrainToViewport) {
-	const safeMaximum = Math.max(1, Math.round(maximum));
-	return constrainToViewport ? viewportRenderHeight(safeMaximum, rows) : safeMaximum;
-}
-function desiredPaneHeight(lineCount, maximum, minimum = 5) {
-	return Math.min(Math.max(minimum, Math.round(maximum)), Math.max(minimum, Math.round(lineCount)));
-}
-function resizeHudPane(paneId, desiredHeight, previousHeight, runner = (args) => ({ status: spawnSync("tmux", args, { stdio: "ignore" }).status })) {
-	if (!paneId) return null;
-	if (previousHeight === desiredHeight) return previousHeight;
-	return runner([
-		"resize-pane",
-		"-t",
-		paneId,
-		"-y",
-		String(desiredHeight)
-	]).status === 0 ? desiredHeight : previousHeight;
-}
-function readCmuxPaneGeometry(workspaceId, paneId, runner = defaultCmuxRunner) {
-	if (!workspaceId || !paneId) return null;
-	const result = runner([
-		"--json",
-		"--id-format",
-		"both",
-		"list-panes",
-		"--workspace",
-		workspaceId
-	]);
-	if (result.status !== 0 || !result.stdout) return null;
-	try {
-		const payload = JSON.parse(result.stdout);
-		const containerHeightPoints = Number(payload.container_frame?.height);
-		const pane = Array.isArray(payload.panes) ? payload.panes.find((entry) => entry?.id === paneId) : void 0;
-		const rows = Number(pane?.rows);
-		const heightPoints = Number(pane?.pixel_frame?.height);
-		if (!pane || !Number.isFinite(rows) || rows <= 0 || !Number.isFinite(heightPoints) || heightPoints <= 0 || !Number.isFinite(containerHeightPoints) || containerHeightPoints <= 0) return null;
-		return {
-			rows,
-			heightPoints,
-			containerHeightPoints,
-			pointsPerRow: Math.min(40, Math.max(12, heightPoints / rows))
-		};
-	} catch {
-		return null;
-	}
-}
-function resizeCmuxPane(paneId, sourcePaneId, workspaceId, desiredHeight, currentRows, previousHeight, runner = defaultCmuxRunner) {
-	if (!paneId || !sourcePaneId || !workspaceId) return {
-		height: null,
-		issued: false,
-		fraction: null
-	};
-	if (previousHeight === desiredHeight) return {
-		height: previousHeight,
-		issued: false,
-		fraction: null
-	};
-	const geometry = readCmuxPaneGeometry(workspaceId, paneId, runner);
-	const rows = geometry?.rows ?? (currentRows && Number.isFinite(currentRows) ? Math.floor(currentRows) : null);
-	if (!rows) return {
-		height: null,
-		issued: false,
-		fraction: null
-	};
-	const delta = Math.round(desiredHeight) - rows;
-	if (delta === 0) return {
-		height: desiredHeight,
-		issued: false,
-		fraction: null
-	};
-	const growing = delta > 0;
-	const amount = Math.max(1, Math.round(Math.abs(delta) * (geometry?.pointsPerRow ?? 20)));
-	if (runner([
-		"resize-pane",
-		"--workspace",
-		workspaceId,
-		"--pane",
-		growing ? paneId : sourcePaneId,
-		growing ? "-U" : "-D",
-		"--amount",
-		String(amount)
-	]).status !== 0) return {
-		height: previousHeight,
-		issued: false,
-		fraction: null
-	};
-	const after = readCmuxPaneGeometry(workspaceId, paneId, runner);
-	return {
-		height: desiredHeight,
-		issued: true,
-		fraction: after ? after.heightPoints / after.containerHeightPoints : null
-	};
-}
-function settleCmuxPaneHeight(currentRows, managedHeight, selfFraction, geometry) {
-	if (geometry && selfFraction !== null) {
-		const expectedPoints = selfFraction * geometry.containerHeightPoints;
-		const tolerancePoints = geometry.pointsPerRow * CMUX_MANUAL_RESIZE_TOLERANCE_ROWS;
-		if (Math.abs(geometry.heightPoints - expectedPoints) > tolerancePoints) return {
-			height: managedHeight,
-			manual: true
-		};
-	}
-	if (currentRows && Number.isFinite(currentRows)) return {
-		height: Math.floor(currentRows),
-		manual: false
-	};
-	return {
-		height: managedHeight,
-		manual: false
-	};
-}
-
-//#endregion
 //#region src/codex/session-model.ts
 const MODEL_QUERY_CACHE_MS = 5e3;
 const cache$2 = /* @__PURE__ */ new Map();
@@ -7159,7 +7998,8 @@ function collectProjectInfo(cwd, workspaceRoots = [], env = process.env, include
 //#region src/runtime/state.ts
 function buildHudState(cwd, rollout, sessionStart, config, now = /* @__PURE__ */ new Date(), codexProcess = null, loggedUsage = null, queriedUsage = null, endpoint = null, accountUsage = null) {
 	const workspaceRoots = rollout.session?.workspaceRoots ?? [];
-	const usage = resolveUsageData(evaluateUsageTrust(endpoint, hasTrustedOpenAiAuth(rollout.session, process.env)).trusted ? selectAccountUsage(rollout.usage, loggedUsage, accountUsage) : null, config.display, now);
+	const usageTrust = resolveUsageAccess(endpoint, rollout.session);
+	const usage = resolveUsageData(selectAccountUsage(rollout.usage, loggedUsage, accountUsage, usageTrust), config.display, now);
 	const title = config.display.showSessionName ? collectSessionTitle(rollout.session) : null;
 	const session = rollout.session ? {
 		...rollout.session,
@@ -7212,5 +8052,122 @@ function buildHudState(cwd, rollout, sessionStart, config, now = /* @__PURE__ */
 }
 
 //#endregion
-export { getConfigPath as $, RolloutParser as A, evaluateUsageTrust as B, readSessionBinding as C, waitForRootSessionById as D, waitForNewRootSession as E, readConfiguredExternalUsage as F, hasTrustedOpenAiAuth as G, findExecutable as H, resolveUsageData as I, isOfficialOpenAIEndpoint as J, findCodexLogDatabase as K, readCachedAccountUsage as L, persistRolloutRateLimits as M, readLatestLoggedRateLimits as N, writeSessionBinding as O, readCachedConfiguredExternalUsage as P, getCodexHome as Q, refreshAccountUsage as R, findRootSessionById as S, snapshotRootSessions as T, shellCommand as U, HUD_VERSION as V, shellQuote as W, resolveProcessSession as X, resolveProcessEndpoint as Y, resolveSessionEndpoint as Z, DEFAULT_GENERAL_EXTERNAL_USAGE_QUERY as _, resizeCmuxPane as a, createSessionBindingPath as b, renderHud as c, sliceAnsi as d, getHudStateDirectory as et, loadConfig as f, DEFAULT_CONFIG as g, rawConfigVersion as h, readCmuxPaneGeometry as i, inspectLoggedRateLimitTargets as j, findActiveSession as k, truncateAnsi as l, applyConfigMigrations as m, desiredPaneHeight as n, resizeHudPane as o, reloadConfig as p, inspectCodexLogSchema as q, hudRenderHeight as r, settleCmuxPaneHeight as s, buildHudState as t, getLegacyStateDirectory as tt, visibleWidth as u, LATE_DISCOVERY_GRACE_MS as v, sessionClaimGuard as w, findLateRootSession as x, acquireSessionDiscoveryLock as y, selectAccountUsage as z };
-//# sourceMappingURL=state-DkACdgED.mjs.map
+//#region src/runtime/runtime-integrity.ts
+function hash(data) {
+	return createHash("sha256").update(data).digest("hex");
+}
+function runtimeFiles(directory) {
+	const files = [];
+	const visit = (parent) => {
+		for (const entry of fs.readdirSync(parent, { withFileTypes: true })) {
+			const file = path.join(parent, entry.name);
+			if (entry.isDirectory()) visit(file);
+			else if (entry.name.endsWith(".mjs")) {
+				if (!entry.isFile()) throw new Error(`Unexpected runtime module: ${file}`);
+				files.push([path.relative(directory, file), hash(fs.readFileSync(file))]);
+			}
+		}
+	};
+	visit(directory);
+	const inventory = Object.fromEntries(files.sort(([left], [right]) => left.localeCompare(right, "en")));
+	if (!inventory["cli.mjs"] || !inventory["render-cli.mjs"]) throw new Error(`Codex HUD runtime is incomplete: ${directory}`);
+	for (const [name] of files) {
+		const module = fs.readFileSync(path.join(directory, name), "utf8");
+		for (const [, reference, dynamicReference] of module.matchAll(/(?:^|\n)\s*(?:import|export)\s+(?:[^\s;][^\n;]*?\bfrom\s+)?["'](\.\.?\/[^"'\n]+\.mjs)["']|\bimport\(["'](\.\.?\/[^"'\n]+\.mjs)["']\)/g)) {
+			const dependency = reference ?? dynamicReference;
+			if (dependency && !Object.hasOwn(inventory, path.normalize(path.join(path.dirname(name), dependency)))) throw new Error(`Codex HUD runtime is missing a dependency referenced by ${name}: ${dependency}`);
+		}
+	}
+	return inventory;
+}
+function runtimeFingerprint(files) {
+	return hash(JSON.stringify(Object.entries(files).sort(([left], [right]) => left.localeCompare(right, "en"))));
+}
+
+//#endregion
+//#region src/runtime/window-status.ts
+const REPORT_REFRESH_MS = 5e3;
+function reportPath(bindingPath) {
+	return `${bindingPath}.renderer.json`;
+}
+function readWindowStatus(bindingPath) {
+	const file = reportPath(bindingPath);
+	try {
+		const stat = fs.lstatSync(file);
+		if (!stat.isFile() || stat.size > 16 * 1024 || process.getuid && stat.uid !== process.getuid()) return null;
+		const report = JSON.parse(fs.readFileSync(file, "utf8"));
+		return report.renderer && Number.isInteger(report.renderer.pid) && typeof report.renderer.birth === "string" && typeof report.timestamp === "number" && typeof report.hudVersion === "string" && report.usage ? report : null;
+	} catch {
+		return null;
+	}
+}
+function watchWindowStatus(bindingPath, backend) {
+	const renderer = readProcessTable([process.pid])?.get(process.pid);
+	let fingerprint = null;
+	try {
+		fingerprint = runtimeFingerprint(runtimeFiles(path.dirname(process.argv[1] ?? "")));
+	} catch {}
+	const file = reportPath(bindingPath);
+	let last = null;
+	let lastAt = 0;
+	return {
+		publish(frame, now = Date.now()) {
+			if (!renderer) return;
+			const content = JSON.stringify(frame);
+			if (content === last && now - lastAt < REPORT_REFRESH_MS) return;
+			const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
+			try {
+				fs.writeFileSync(temporary, JSON.stringify({
+					...frame,
+					renderer: {
+						pid: renderer.pid,
+						birth: renderer.birth
+					},
+					fingerprint,
+					timestamp: now,
+					hudVersion: HUD_VERSION,
+					backend
+				}), {
+					mode: 384,
+					flag: "wx"
+				});
+				fs.renameSync(temporary, file);
+				last = content;
+				lastAt = now;
+			} catch {} finally {
+				try {
+					fs.rmSync(temporary, { force: true });
+				} catch {}
+			}
+		},
+		dispose() {
+			const current = readWindowStatus(bindingPath);
+			if (current?.renderer.pid === renderer?.pid && current?.renderer.birth === renderer?.birth) try {
+				fs.rmSync(file, { force: true });
+			} catch {}
+		}
+	};
+}
+function summarizeWindowUsage(usage, hiddenReason) {
+	return {
+		visible: Boolean(usage && !hiddenReason),
+		source: !hiddenReason && usage ? usage.source ?? "external-snapshot" : null,
+		observedAt: usage?.observedAt?.toISOString() ?? null,
+		refreshFailed: Boolean(usage?.refreshFailed),
+		hiddenReason,
+		windows: hiddenReason ? [] : [
+			usage?.primary,
+			usage?.secondary,
+			usage?.individual
+		].flatMap((window) => window ? [{
+			label: window.label,
+			percent: window.percent,
+			windowMinutes: window.windowMinutes ?? null,
+			resetAt: window.resetAt?.toISOString() ?? null
+		}] : [])
+	};
+}
+
+//#endregion
+export { readLatestLoggedRateLimits as $, resizeHudPane as A, normalizedPath as B, createTmuxRunner as C, hudRenderHeight as D, desiredPaneHeight as E, claimedByAnotherWindow as F, verifiedBindingProcess as G, sessionClaimGuard as H, createLiveBindingResolver as I, findActiveSession as J, waitForNewRootSession as K, createSessionBindingPath as L, BINDING_FILE_PATTERN as M, LATE_DISCOVERY_GRACE_MS as N, readCmuxPaneGeometry as O, acquireSessionDiscoveryLock as P, persistRolloutRateLimits as Q, findLateRootSession as R, createPrivateTmuxSocketPath as S, getLegacyStateDirectory as St, launchNewTmuxSession as T, snapshotRootSessions as U, readSessionBinding as V, updateSessionBinding as W, RolloutParser as X, readSessionCandidate as Y, inspectLoggedRateLimitTargets as Z, canRefreshTmuxWindow as _, processDescendsFrom as _t, runtimeFingerprint as a, refreshAccountUsage as at, reclaimHudState as b, getConfigPath as bt, truncateAnsi as c, findExecutable as ct, loadConfig as d, resolveUsageAccess as dt, readCachedConfiguredExternalUsage as et, reloadConfig as f, findCodexLogDatabase as ft, DEFAULT_GENERAL_EXTERNAL_USAGE_QUERY as g, isSameProcess as gt, DEFAULT_CONFIG as h, resolveSessionEndpoint as ht, runtimeFiles as i, readCachedAccountUsage as it, settleCmuxPaneHeight as j, resizeCmuxPane as k, visibleWidth as l, shellCommand as lt, rawConfigVersion as m, isOfficialOpenAIEndpoint as mt, summarizeWindowUsage as n, resolveUsageData as nt, buildHudState as o, selectAccountUsage as ot, applyConfigMigrations as p, inspectCodexLogSchema as pt, writeSessionBinding as q, watchWindowStatus as r, inspectAccountUsage as rt, renderHud as s, HUD_VERSION as st, readWindowStatus as t, readConfiguredExternalUsage as tt, sliceAnsi as u, shellQuote as ut, identifyLegacyRendererVersion as v, readProcessTable as vt, launchInsideTmux as w, refreshTmuxWindows as x, getHudStateDirectory as xt, inspectTmuxWindows as y, getCodexHome as yt, findRootSessionById as z };
+//# sourceMappingURL=window-status-7REMbske.mjs.map
