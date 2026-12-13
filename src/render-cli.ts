@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import type { Buffer } from 'node:buffer'
+import type { BindingReason, SessionBinding } from './runtime/session-binding.js'
 import type { ConversationTurn, SessionImage } from './types/state.js'
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
@@ -9,11 +10,10 @@ import { pathToFileURL } from 'node:url'
 import { readCachedAccountUsage, refreshAccountUsage } from './codex/account-usage.js'
 import { readCachedConfiguredExternalUsage, readConfiguredExternalUsage } from './codex/external-usage.js'
 import { persistRolloutRateLimits, readLatestLoggedRateLimits } from './codex/log-rate-limits.js'
-import { evaluateUsageTrust } from './codex/rate-limits.js'
 import { RolloutParser } from './codex/rollout-parser.js'
-import { isOfficialOpenAIEndpoint, resolveProcessEndpoint, resolveProcessSession, resolveSessionEndpoint } from './codex/session-endpoint.js'
+import { isOfficialOpenAIEndpoint, resolveSessionEndpoint } from './codex/session-endpoint.js'
 import { findActiveSession } from './codex/session-finder.js'
-import { hasTrustedOpenAiAuth } from './collectors/session-metadata.js'
+import { resolveUsageAccess } from './collectors/session-metadata.js'
 import { loadConfig, reloadConfig } from './config/load.js'
 import {
   copyImagePath,
@@ -29,10 +29,12 @@ import {
   renderNavigator,
   splitNavigatorInput,
 } from './navigator/index.js'
+import { truncateAnsi } from './render/format.js'
 import { renderHud } from './render/index.js'
 import { copyText } from './runtime/clipboard.js'
 import { watchConfigPath } from './runtime/config-watch.js'
 import { createHeartbeatScheduler } from './runtime/heartbeat.js'
+import { inspectTmuxWindows } from './runtime/managed-windows.js'
 import {
   DEFAULT_HUD_MAX_HEIGHT,
   desiredPaneHeight,
@@ -43,8 +45,9 @@ import {
   resizeHudPane,
   settleCmuxPaneHeight,
 } from './runtime/pane-size.js'
-import { readSessionBinding, sessionClaimGuard, writeSessionBinding } from './runtime/session-binding.js'
+import { createLiveBindingResolver } from './runtime/session-binding.js'
 import { buildHudState } from './runtime/state.js'
+import { summarizeWindowUsage, watchWindowStatus } from './runtime/window-status.js'
 
 interface RenderCliOptions {
   cwd: string
@@ -128,10 +131,17 @@ export async function runRenderCli(args = process.argv.slice(2)): Promise<void> 
   })
   const navigator = createNavigatorState()
   const imageViewer = createImageViewerState()
-  // Resume must wait for the requested thread, never a new neighbor.
-  const canClaim = options.sessionBindingPath && !options.allowModifiedSession
-    ? sessionClaimGuard(options.cwd, options.sessionBindingPath)
-    : () => false
+  const resolveBinding = options.sessionBindingPath && !options.sessionPath
+    ? createLiveBindingResolver(options.sessionBindingPath, options.cwd)
+    : null
+  const report = options.sessionBindingPath && !options.once
+    ? watchWindowStatus(options.sessionBindingPath, process.env.TMUX ? 'tmux' : options.cmuxPaneId ? 'cmux' : 'terminal')
+    : null
+  let recovery: SessionBinding | null = null
+  let lastRecoveryAt = Number.NEGATIVE_INFINITY
+  let bindingReason: BindingReason = 'binding-missing'
+  let confirmedSessionId: string | null = null
+  let codexProcess: { pid: number, launchedAt: Date } | null = null
   let currentSessionPath = options.sessionPath
   let lastDiscoveryAt = 0
   let sessionWatcher: fs.FSWatcher | null = null
@@ -148,7 +158,6 @@ export async function runRenderCli(args = process.argv.slice(2)): Promise<void> 
   let latestTurns: ConversationTurn[] = []
   let latestImages: SessionImage[] = []
   let latestSessionId: string | null = null
-  let codexPid: number | null = null
   const paneId = process.env.TMUX_PANE ?? null
   const configMtime = (): number => {
     try {
@@ -174,41 +183,30 @@ export async function runRenderCli(args = process.argv.slice(2)): Promise<void> 
       sessionWatcher?.close()
       sessionWatcher = null
     }
-    // A live binding can change after /new, resume, or an explicit repair.
-    // Never rediscover by cwd once bound: shared app-servers host other threads.
-    if (!options.sessionPath && (options.sessionBindingPath || !currentSessionPath) && nowMs - lastDiscoveryAt >= 250) {
+    if (!options.sessionPath && (resolveBinding || !currentSessionPath) && nowMs - lastDiscoveryAt >= 250) {
       lastDiscoveryAt = nowMs
-      const binding = options.sessionBindingPath
-        ? readSessionBinding(options.sessionBindingPath)
-        : null
-      codexPid = binding?.codexPid ?? codexPid
-      let bound = binding?.rolloutPath ?? null
-      if (!bound && !currentSessionPath && options.sessionBindingPath && codexPid) {
-        const processSession = resolveProcessSession(
-          codexPid,
-          options.cwd,
-          options.launchedAfter ?? startedAt,
-          process.env,
-          nowMs,
-          canClaim,
-        )
-        // Discovery runs subprocesses. A manual bind can win during that time.
-        if (processSession && !readSessionBinding(options.sessionBindingPath).rolloutPath) {
-          bound = processSession.rolloutPath
-          writeSessionBinding(options.sessionBindingPath, bound, codexPid)
+      let bound = resolveBinding?.({ now: nowMs, recover: recovery, write: !options.once })
+      if (resolveBinding && bound && !bound.process && paneId && nowMs - lastRecoveryAt >= 5_000) {
+        lastRecoveryAt = nowMs
+        const socket = process.env.TMUX?.match(/^(.*),\d+,\d+$/)?.[1]
+        if (socket) {
+          recovery = inspectTmuxWindows(process.env, undefined, [socket]).windows.find(window => window.pane.id === paneId && window.bindingPath === options.sessionBindingPath)?.recovery ?? null
+          if (recovery)
+            bound = resolveBinding({ now: nowMs, recover: recovery, write: !options.once })
         }
       }
-      const discovered = bound
-        ? { path: bound }
-        : options.sessionBindingPath
-          ? currentSessionPath ? { path: currentSessionPath } : null
-          : findActiveSession({
-              cwd: options.cwd,
-              launchedAfter: options.launchedAfter,
-              allowModifiedBeforeLaunch: options.allowModifiedSession,
-            })
-      if (discovered?.path !== currentSessionPath) {
-        currentSessionPath = discovered?.path ?? null
+      bindingReason = bound?.reason ?? 'binding-missing'
+      confirmedSessionId = bound?.binding?.thread?.id ?? null
+      codexProcess = bound?.process ? { pid: bound.process.pid, launchedAt: new Date(bound.process.startedAt) } : null
+      const discovered = resolveBinding
+        ? bound?.rolloutPath ?? null
+        : findActiveSession({
+          cwd: options.cwd,
+          launchedAfter: options.launchedAfter,
+          allowModifiedBeforeLaunch: options.allowModifiedSession,
+        })?.path ?? null
+      if (discovered !== currentSessionPath) {
+        currentSessionPath = discovered
         parser.setFile(currentSessionPath)
         sessionWatcher?.close()
         sessionWatcher = null
@@ -227,16 +225,20 @@ export async function runRenderCli(args = process.argv.slice(2)): Promise<void> 
         }
       }
     }
-    const rollout = parser.parse()
-    const codexProcess = codexPid ? { pid: codexPid, launchedAt: options.launchedAfter ?? startedAt } : null
+    let rollout = parser.parse()
+    if (resolveBinding && rollout.session && rollout.session.id !== confirmedSessionId) {
+      // A file can be atomically replaced after its metadata is checked.
+      // Discard that parse before displaying any of the replacement's data.
+      bindingReason = 'thread-unverified'
+      currentSessionPath = null
+      parser.setFile(null)
+      rollout = parser.parse()
+    }
     const now = new Date()
     const endpoint = rollout.session
       ? resolveSessionEndpoint(rollout.session.id)
-      : codexProcess ? resolveProcessEndpoint(codexProcess.pid, codexProcess.launchedAt) : null
-    const usageTrust = evaluateUsageTrust(
-      endpoint?.url ?? null,
-      hasTrustedOpenAiAuth(rollout.session, process.env),
-    )
+      : null
+    const usageTrust = resolveUsageAccess(endpoint?.url ?? null, rollout.session)
     if ((loaded.config.display.showUsage || loaded.config.display.showAuth) && usageTrust.trusted) {
       persistRolloutRateLimits(
         rollout.usage,
@@ -260,10 +262,10 @@ export async function runRenderCli(args = process.argv.slice(2)): Promise<void> 
             now.getTime(),
           )
       : null
-    const accountUsage = loaded.config.display.showUsage && usageTrust.trusted
+    const accountUsage = loaded.config.display.showUsage && usageTrust.accountEndpoint
       ? options.once
-        ? await refreshAccountUsage(usageTrust.effectiveEndpoint)
-        : readCachedAccountUsage(usageTrust.effectiveEndpoint, process.env, () => void render())
+        ? await refreshAccountUsage(usageTrust.accountEndpoint)
+        : readCachedAccountUsage(usageTrust.accountEndpoint, process.env, () => void render())
       : null
     const state = buildHudState(
       options.cwd,
@@ -277,6 +279,20 @@ export async function runRenderCli(args = process.argv.slice(2)): Promise<void> 
       endpoint?.url ?? null,
       accountUsage,
     )
+    const usageHidden = !loaded.config.display.showUsage
+      ? 'display-disabled'
+      : state.usage
+        ? null
+        : resolveBinding && bindingReason !== 'bound'
+          ? bindingReason
+          : accountUsage?.failed
+            ? 'account-refresh-failed'
+            : !usageTrust.trusted && !usageTrust.accountEndpoint ? usageTrust.reason : 'no-fresh-usage-observation'
+    report?.publish({
+      binding: options.sessionPath ? 'bound' : bindingReason,
+      sessionId: state.session?.id ?? null,
+      usage: summarizeWindowUsage(state.usage, usageHidden),
+    }, nowMs)
     latestTurns = state.conversationTurns
     latestImages = state.images
     if (latestSessionId !== (state.session?.id ?? null)) {
@@ -317,6 +333,14 @@ export async function runRenderCli(args = process.argv.slice(2)): Promise<void> 
             },
             now: new Date(),
           })
+    if (resolveBinding && bindingReason !== 'bound' && !imageViewer.active && !navigator.active) {
+      const label = loaded.config.language === 'zh-Hans'
+        ? bindingReason === 'rollout-missing' ? 'HUD · 会话文件暂不可用' : 'HUD · 会话归属尚未确认'
+        : bindingReason === 'rollout-missing' ? 'HUD · Session file unavailable' : 'HUD · Session ownership unverified'
+      lines.unshift(truncateAnsi(label, width))
+      if (lines.length > height)
+        lines.pop()
+    }
     const frame = lines.join('\n')
     if (options.once) {
       process.stdout.write(`${frame}\n`)
@@ -698,6 +722,7 @@ export async function runRenderCli(args = process.argv.slice(2)): Promise<void> 
     }
     sessionWatcher?.close()
     configWatcher?.close()
+    report?.dispose()
     process.off('SIGWINCH', onResize)
     process.stdin.off('data', onInput)
     if (process.stdin.isTTY && process.stdin.isRaw) {

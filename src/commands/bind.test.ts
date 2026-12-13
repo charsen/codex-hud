@@ -1,14 +1,17 @@
+import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { readSessionBinding, writeSessionBinding } from '../runtime/session-binding.js'
+import { readProcessTable } from '../runtime/process-identity.js'
+import { normalizedPath, readSessionBinding, writeSessionBinding } from '../runtime/session-binding.js'
 import { runBind } from './bind.js'
 
 let home: string
 let cwd: string
 let bindingPath: string
+let child: ReturnType<typeof spawn>
 
 function session(id: string, project = cwd, source: unknown = 'cli'): string {
   const file = path.join(home, 'sessions', `rollout-${id}.jsonl`)
@@ -27,11 +30,23 @@ beforeEach(() => {
   cwd = path.join(home, 'project')
   fs.mkdirSync(cwd)
   bindingPath = path.join(home, 'binding.json')
-  writeSessionBinding(bindingPath, session('old'), 4242)
+  child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+  const table = readProcessTable([process.pid, child.pid!])
+  const owner = table!.get(process.pid)!
+  const codex = table!.get(child.pid!)!
+  writeSessionBinding(bindingPath, {
+    cwd: normalizedPath(cwd),
+    codexPid: codex.pid,
+    owner: { pid: owner.pid, birth: owner.birth },
+    codex: { pid: codex.pid, birth: codex.birth },
+    rolloutPath: session('old'),
+    thread: { id: 'old', confirmedAt: Date.now(), source: 'manual' },
+  })
   vi.spyOn(process.stdout, 'write').mockReturnValue(true)
 })
 
 afterEach(() => {
+  child?.kill()
   fs.rmSync(home, { recursive: true, force: true })
 })
 
@@ -43,7 +58,7 @@ describe('explicit live HUD binding', () => {
       CODEX_HOME: home,
       CODEX_THREAD_ID: 'current',
     })).toBe(0)
-    expect(readSessionBinding(bindingPath)).toEqual({ rolloutPath: target, codexPid: 4242 })
+    expect(readSessionBinding(bindingPath)).toMatchObject({ rolloutPath: target, codexPid: child.pid })
   })
 
   it('allows an explicit root ID to override the invoking tool thread', () => {
@@ -52,7 +67,7 @@ describe('explicit live HUD binding', () => {
       CODEX_HOME: home,
       CODEX_THREAD_ID: 'other',
     })
-    expect(readSessionBinding(bindingPath).rolloutPath).toBe(target)
+    expect(readSessionBinding(bindingPath)?.rolloutPath).toBe(target)
   })
 
   it.each(['missing', 'foreign', 'child'])('rejects %s without changing the binding', (id) => {
@@ -72,7 +87,7 @@ describe('explicit live HUD binding', () => {
     fs.writeFileSync(bindingPath, '{}')
     expect(() => runBind(['--cwd', cwd, '--session-binding', bindingPath, '--session-id', 'old'], {
       CODEX_HOME: home,
-    })).toThrow('no valid Codex process')
+    })).toThrow('no verified live Codex process')
     expect(fs.readFileSync(bindingPath, 'utf8')).toBe('{}')
   })
 })

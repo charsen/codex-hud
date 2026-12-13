@@ -164,6 +164,18 @@ describe('account quota polling', () => {
     expect((await refreshAccountUsage(endpoint, env)).failed).toBe(false)
   })
 
+  it('accepts a slow weekly response before the next shared refresh', async () => {
+    const { env } = setup()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const rpc = server(response(), { wait: true })
+    const running = refreshAccountUsage(endpoint, env)
+    await vi.advanceTimersByTimeAsync(38_000)
+    expect(rpc.child.stdin.writableEnded).toBe(false)
+    rpc.reply()
+    expect(await running).toMatchObject({ failed: false, usage: { primary: { label: '1w', percent: 65 } } })
+    expect(ACCOUNT_USAGE_TIMEOUT_MS).toBeLessThan(ACCOUNT_USAGE_REFRESH_MS)
+  })
+
   it('bounds a hung process and releases the shared lease', async () => {
     const { env, home } = setup()
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
@@ -285,6 +297,20 @@ describe('account normalization and selection', () => {
     expect(accountRateLimits({ rateLimits: response().rateLimitsByLimitId.codex })?.primary?.used_percent).toBe(65)
     const raw = accountRateLimits({ rateLimits: { ...response().rateLimitsByLimitId.codex, individualLimit: { remainingPercent: 35, resetsAt: now / 1000 + 300 } } })
     expect(normalizeAccountRateLimits(raw)?.individual?.percent).toBe(65)
+  })
+
+  it('keeps the weekly account window without merging untrusted session or log values', () => {
+    const access = { trusted: false, accountEndpoint: 'https://chatgpt.com' }
+    const usage = observeUsage(normalizeAccountRateLimits({ primary: { used_percent: 49, window_minutes: 10080 } }), new Date(now), 'account')
+    const other = observeUsage(normalizeAccountRateLimits({ primary: { used_percent: 95, window_minutes: 10080 } }), new Date(now + 1000), 'rollout')
+    const account = { enabled: true, usage, attemptedAt: new Date(now), failed: true, authModifiedAt: now - 1000 }
+    expect(selectAccountUsage(other, other, account, access)).toMatchObject({
+      primary: { label: '1w', percent: 49 },
+      refreshFailed: true,
+      source: 'account',
+    })
+    expect(selectAccountUsage(other, other, null, access)).toBeNull()
+    expect(selectAccountUsage(other, other, account, { ...access, accountEndpoint: null })).toBeNull()
   })
 
   it('never lets older observations override newer data, including legitimate quota resets', () => {

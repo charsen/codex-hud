@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { collectAuthInfo, collectSessionTitle, hasTrustedOpenAiAuth } from './session-metadata.js'
+import { collectAuthInfo, collectSessionTitle, hasTrustedOpenAiAuth, resolveUsageAccess } from './session-metadata.js'
 
 const SESSION_START = Date.parse('2026-07-20T00:00:00Z')
 const directories: string[] = []
@@ -108,6 +108,35 @@ describe('session metadata collectors', () => {
     expect(collectAuthInfo('team', session('session-chatgpt'), { CODEX_HOME: codexHome })).toEqual({
       method: 'ChatGPT team',
     })
+  })
+
+  it('allows only the isolated account reader after unrelated config rewrites on built-in OpenAI', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-auth-rewrite-'))
+    directories.push(home)
+    const env = { CODEX_HOME: home }
+    const current = { ...session('long-running'), modelProvider: 'openai' }
+    const config = path.join(home, 'config.toml')
+    fs.writeFileSync(path.join(home, 'auth.json'), JSON.stringify({ tokens: { access_token: 'fixture' } }))
+    fs.writeFileSync(config, 'model = "example"')
+    const later = new Date(SESSION_START + 1000)
+    fs.utimesSync(config, later, later)
+    expect(resolveUsageAccess(null, current, env)).toMatchObject({
+      trusted: false,
+      effectiveEndpoint: null,
+      accountEndpoint: 'https://chatgpt.com',
+    })
+    expect(resolveUsageAccess('https://relay.example.org', current, env).accountEndpoint).toBeNull()
+    fs.unlinkSync(config)
+    expect(resolveUsageAccess(null, current, env)).toMatchObject({ trusted: false, accountEndpoint: 'https://chatgpt.com' })
+    expect(resolveUsageAccess(null, current, { ...env, OPENAI_BASE_URL: 'https://api.openai.com/v1' }).accountEndpoint).toBe('https://chatgpt.com')
+    expect(resolveUsageAccess(null, current, { ...env, OPENAI_BASE_URL: 'https://relay.example.org' }).accountEndpoint).toBeNull()
+    expect(resolveUsageAccess(null, current, { ...env, OPENAI_API_KEY: 'fixture' }).accountEndpoint).toBeNull()
+    expect(resolveUsageAccess(null, { ...current, modelProvider: 'other' }, env).accountEndpoint).toBeNull()
+    for (const override of ['model_provider = "relay"', '[model_providers.openai]', 'chatgpt_base_url = "https://relay.example.org"']) {
+      fs.writeFileSync(config, override)
+      fs.utimesSync(config, later, later)
+      expect(resolveUsageAccess(null, current, env).accountEndpoint).toBeNull()
+    }
   })
 
   it('trusts an unchanged provider that explicitly uses OpenAI authentication', () => {

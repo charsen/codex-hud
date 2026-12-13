@@ -46,6 +46,7 @@ export function createTmuxRunner(
       return spawnSync('tmux', socketPath ? ['-S', socketPath, ...args] : args, {
         encoding: 'utf8',
         env,
+        timeout: stdio === 'pipe' ? 1000 : undefined,
         stdio: stdio === 'inherit' ? 'inherit' : ['ignore', 'pipe', 'pipe'],
       })
     },

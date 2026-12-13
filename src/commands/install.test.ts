@@ -65,7 +65,7 @@ describe('managed installer', () => {
     expect(launched.stdout).toContain('runtime:v1 args:--no-hud,--version')
     expect(inspectManagedInstall()).toMatchObject({
       present: true,
-      stateVersion: 2,
+      stateVersion: 3,
       hudVersionMatches: true,
       runtimeComplete: true,
       checksumsPresent: true,
@@ -97,7 +97,7 @@ describe('managed installer', () => {
     environment()
     runInstall([])
     const stableRuntime = path.join(process.env.CODEX_HOME!, 'codex-hud', 'runtime')
-    fs.appendFileSync(path.join(stableRuntime, 'cli.mjs'), '\n// modified\n')
+    fs.appendFileSync(path.join(stableRuntime, 'shared.mjs'), '\n// modified\n')
 
     expect(inspectManagedInstall()).toMatchObject({
       present: true,
@@ -105,6 +105,14 @@ describe('managed installer', () => {
       checksumsPresent: true,
       checksumsValid: false,
     })
+  })
+
+  it('reports missing shared runtime code even when both entrypoints remain', () => {
+    environment()
+    runInstall([])
+    const stableRuntime = path.join(process.env.CODEX_HOME!, 'codex-hud', 'runtime')
+    fs.unlinkSync(path.join(stableRuntime, 'shared.mjs'))
+    expect(inspectManagedInstall()).toMatchObject({ runtimeComplete: false, checksumsValid: false })
   })
 
   it('treats a malformed runtime directory in install state as unavailable', () => {

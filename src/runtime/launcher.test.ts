@@ -146,8 +146,8 @@ describe('non-interfering launcher', () => {
     const bindingPath = path.join(cwd, 'binding.json')
     const child = runCodexChild(['resume', id, '--dangerously-bypass-approvals-and-sandbox'], null, false, cwd, bindingPath, env)
     try {
-      await waitFor(() => readSessionBinding(bindingPath).rolloutPath !== null, 5_000)
-      expect(readSessionBinding(bindingPath).rolloutPath).toBe(rolloutPath)
+      await waitFor(() => readSessionBinding(bindingPath)?.rolloutPath != null, 5_000)
+      expect(readSessionBinding(bindingPath)?.rolloutPath).toBe(rolloutPath)
       expect(fs.statSync(rolloutPath).mtimeMs).toBe(unchangedMtime)
       expect(fs.existsSync(path.join(env.CODEX_HOME!, 'codex-hud', 'bindings', 'locks'))).toBe(false)
     }
@@ -312,15 +312,15 @@ describe('non-interfering launcher', () => {
 
     const child = runCodexChild([], null, false, cwd, bindingPath)
     try {
-      await waitFor(() => readSessionBinding(bindingPath).rolloutPath !== null, 5_000)
-      expect(readSessionBinding(bindingPath).rolloutPath).toBe(rolloutPath)
-      expect(readSessionBinding(bindingPath).codexPid).toBeGreaterThan(0)
+      await waitFor(() => readSessionBinding(bindingPath)?.rolloutPath != null, 5_000)
+      expect(readSessionBinding(bindingPath)?.rolloutPath).toBe(rolloutPath)
+      expect(readSessionBinding(bindingPath)?.codexPid).toBeGreaterThan(0)
     }
     finally {
       finish()
       expect(await child).toBe(17)
     }
-    expect(readSessionBinding(bindingPath).rolloutPath).toBeNull()
+    expect(readSessionBinding(bindingPath)).toBeNull()
   }, 10_000)
 
   it('preserves a manual binding when a neighboring rollout appears during discovery', async () => {
@@ -340,11 +340,15 @@ describe('non-interfering launcher', () => {
     process.env.CODEX_HUD_CODEX_BIN = codex
     const child = runCodexChild([], null, false, root, binding)
     try {
-      await waitFor(() => Boolean(readSessionBinding(binding).codexPid), 5_000)
-      writeSessionBinding(binding, manual, readSessionBinding(binding).codexPid)
+      await waitFor(() => Boolean(readSessionBinding(binding)?.codexPid), 5_000)
+      writeSessionBinding(binding, {
+        ...readSessionBinding(binding)!,
+        rolloutPath: manual,
+        thread: { id: 'manual', source: 'manual', confirmedAt: Date.now() },
+      })
       fs.writeFileSync(path.join(sessions, 'rollout-other.jsonl'), metadata('other'))
       await waitFor(() => fs.readdirSync(path.join(root, 'codex-hud', 'bindings', 'locks')).length === 0, 5_000)
-      expect(readSessionBinding(binding).rolloutPath).toBe(manual)
+      expect(readSessionBinding(binding)?.rolloutPath).toBe(manual)
     }
     finally {
       finish()
@@ -378,15 +382,15 @@ describe('non-interfering launcher', () => {
 
     const child = runCodexChild([], null, false, cwd, bindingPath)
     try {
-      await waitFor(() => readSessionBinding(bindingPath).rolloutPath !== null, 5_000)
-      expect(readSessionBinding(bindingPath).rolloutPath).toBe(rolloutPath)
-      expect(readSessionBinding(bindingPath).codexPid).toBeGreaterThan(0)
+      await waitFor(() => readSessionBinding(bindingPath)?.rolloutPath != null, 5_000)
+      expect(readSessionBinding(bindingPath)?.rolloutPath).toBe(rolloutPath)
+      expect(readSessionBinding(bindingPath)?.codexPid).toBeGreaterThan(0)
     }
     finally {
       finish()
       expect(await child).toBe(17)
     }
-    expect(readSessionBinding(bindingPath).rolloutPath).toBeNull()
+    expect(readSessionBinding(bindingPath)).toBeNull()
   }, 10_000)
 
   it('binds a first-message rollout after the startup window without borrowing a later launch', async () => {
@@ -406,8 +410,8 @@ describe('non-interfering launcher', () => {
     env.CODEX_HUD_CODEX_BIN = codex
     const child = runCodexChild([], null, false, cwd, bindingPath, env)
     try {
-      await waitFor(() => readSessionBinding(bindingPath).rolloutPath !== null, 15_000)
-      expect(readSessionBinding(bindingPath).rolloutPath).toBe(rolloutPath)
+      await waitFor(() => readSessionBinding(bindingPath)?.rolloutPath != null, 15_000)
+      expect(readSessionBinding(bindingPath)?.rolloutPath).toBe(rolloutPath)
       const locks = path.join(env.CODEX_HOME!, 'codex-hud', 'bindings', 'locks')
       expect(fs.readdirSync(locks)).toEqual([])
     }
@@ -448,9 +452,9 @@ describe('non-interfering launcher', () => {
       await waitFor(() => fs.existsSync(rolloutPath), 15_000)
       // The original ten-second window is not widened to immediately borrow a
       // late thread: finish the grace period before checking uniqueness.
-      expect(readSessionBinding(bindingPath).rolloutPath).toBeNull()
-      await waitFor(() => readSessionBinding(bindingPath).rolloutPath !== null, 25_000)
-      expect(readSessionBinding(bindingPath).rolloutPath).toBe(rolloutPath)
+      expect(readSessionBinding(bindingPath)?.rolloutPath).toBeNull()
+      await waitFor(() => readSessionBinding(bindingPath)?.rolloutPath != null, 25_000)
+      expect(readSessionBinding(bindingPath)?.rolloutPath).toBe(rolloutPath)
     }
     finally {
       finish()

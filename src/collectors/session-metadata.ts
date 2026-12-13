@@ -6,6 +6,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import { parse } from 'smol-toml'
+import { evaluateUsageTrust } from '../codex/rate-limits.js'
 import { findCodexStateDatabase, isOfficialOpenAIEndpoint, resolveProcessEndpoint, resolveSessionEndpoint } from '../codex/session-endpoint.js'
 import { getCodexHome } from '../config/paths.js'
 import { setTimedCache } from '../runtime/timed-cache.js'
@@ -172,10 +173,12 @@ function hasChatGptCredential(auth: UnknownRecord): boolean {
     .some(key => typeof tokens?.[key] === 'string' && Boolean(tokens[key]))
 }
 
-export function hasTrustedOpenAiAuth(
+// A changed config cannot authenticate an older rollout. It can still allow
+// a separate, account-scoped query to the pinned ChatGPT endpoint.
+function openAiAuthScope(
   session: SessionInfo | null,
   env: NodeJS.ProcessEnv = process.env,
-): boolean {
+): 'session' | 'account' | false {
   if (!session || hasApiKeyCredential(env)) {
     return false
   }
@@ -190,10 +193,10 @@ export function hasTrustedOpenAiAuth(
   }
   try {
     const configPath = path.join(getCodexHome(env), 'config.toml')
-    if (fs.statSync(configPath).mtimeMs > session.startTime.getTime()) {
-      return false
-    }
-    const config = record(parse(fs.readFileSync(configPath, 'utf8')))
+    // Without a config file there is no historical routing evidence either.
+    const stat = fs.statSync(configPath, { throwIfNoEntry: false })
+    const changed = !stat || stat.mtimeMs > session.startTime.getTime()
+    const config = stat ? record(parse(fs.readFileSync(configPath, 'utf8'))) : null
     const providers = record(config?.model_providers)
     const provider = session.modelProvider
       ? record(providers?.[session.modelProvider])
@@ -201,14 +204,37 @@ export function hasTrustedOpenAiAuth(
     // The built-in OpenAI provider has no model_providers entry. A user-defined
     // provider with the same name must still pass the explicit auth/origin checks.
     if (session.modelProvider?.toLowerCase() === 'openai' && !provider) {
-      return true
+      const overrides = [env.OPENAI_BASE_URL, config?.openai_base_url, config?.chatgpt_base_url]
+      if (overrides.some(url => url != null && (typeof url !== 'string' || !isOfficialOpenAIEndpoint(url)))) {
+        return false
+      }
+      if (!changed) {
+        return 'session'
+      }
+      return !config?.profile && (!config?.model_provider || config.model_provider === 'openai') ? 'account' : false
     }
     const baseUrl = typeof provider?.base_url === 'string' ? provider.base_url : null
-    return provider?.requires_openai_auth === true
+    return !changed && provider?.requires_openai_auth === true
       && (!baseUrl || isOfficialOpenAIEndpoint(baseUrl))
+      ? 'session'
+      : false
   }
   catch {
     return false
+  }
+}
+
+export function hasTrustedOpenAiAuth(session: SessionInfo | null, env: NodeJS.ProcessEnv = process.env): boolean {
+  return openAiAuthScope(session, env) === 'session'
+}
+
+export function resolveUsageAccess(endpoint: string | null, session: SessionInfo | null, env: NodeJS.ProcessEnv = process.env) {
+  // An observed origin always wins. Never fall back to account data for a relay.
+  const scope = endpoint ? false : openAiAuthScope(session, env)
+  const trust = evaluateUsageTrust(endpoint, scope === 'session')
+  return {
+    ...trust,
+    accountEndpoint: scope === 'account' ? 'https://chatgpt.com' : trust.trusted ? trust.effectiveEndpoint : null,
   }
 }
 

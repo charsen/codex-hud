@@ -1,21 +1,22 @@
 // @env node
-import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { migrateConfig } from '../config/migrate.js'
 import { getHudStateDirectory, getLegacyStateDirectory } from '../config/paths.js'
+import { canRefreshTmuxWindow, inspectTmuxWindows, reclaimHudState, refreshTmuxWindows } from '../runtime/managed-windows.js'
 import { findExecutable, shellQuote } from '../runtime/process.js'
+import { runtimeFiles, runtimeFingerprint } from '../runtime/runtime-integrity.js'
 import { HUD_VERSION } from '../version.js'
 
 interface InstallState {
-  version: 1 | 2
+  version: 1 | 2 | 3
   realCodex: string
   managedFiles: string[]
   runtimeDirectory?: string
   hudVersion?: string
-  runtimeChecksums?: Record<'cli' | 'render', string>
+  runtimeChecksums?: Record<string, string>
 }
 
 export interface ManagedInstallInspection {
@@ -27,6 +28,7 @@ export interface ManagedInstallInspection {
   runtimeComplete: boolean
   checksumsPresent: boolean
   checksumsValid: boolean | null
+  fingerprint: string | null
 }
 
 const MANAGED_MARKER = '# Managed by Codex HUD'
@@ -43,7 +45,7 @@ function statePath(): string {
 function readInstallState(): InstallState | null {
   try {
     const state = JSON.parse(fs.readFileSync(statePath(), 'utf8')) as InstallState
-    return (state.version === 1 || state.version === 2)
+    return (state.version === 1 || state.version === 2 || state.version === 3)
       && Array.isArray(state.managedFiles)
       && (state.runtimeDirectory === undefined || typeof state.runtimeDirectory === 'string')
       ? state
@@ -54,50 +56,29 @@ function readInstallState(): InstallState | null {
   }
 }
 
-function fileChecksum(filePath: string): string {
-  return createHash('sha256').update(fs.readFileSync(filePath)).digest('hex')
-}
-
-function runtimeChecksums(directory: string): Record<'cli' | 'render', string> {
-  const paths = executablePaths(directory)
-  return {
-    cli: fileChecksum(paths.cli),
-    render: fileChecksum(paths.render),
-  }
-}
-
 export function inspectManagedInstall(): ManagedInstallInspection {
   const state = readInstallState()
   const runtimeDirectory = state ? installedRuntimeDirectory(state) : managedRuntimeDirectory()
-  let runtimeComplete = false
+  let inventory: Record<string, string> | null = null
   try {
-    validateRuntime(runtimeDirectory)
-    runtimeComplete = true
+    inventory = runtimeFiles(runtimeDirectory)
   }
-  catch {
-    runtimeComplete = false
-  }
-  const checksumsPresent = Boolean(state?.runtimeChecksums)
-  let checksumsValid: boolean | null = null
-  if (runtimeComplete && state?.runtimeChecksums) {
-    try {
-      const actual = runtimeChecksums(runtimeDirectory)
-      checksumsValid = actual.cli === state.runtimeChecksums.cli
-        && actual.render === state.runtimeChecksums.render
-    }
-    catch {
-      checksumsValid = false
-    }
-  }
+  catch { /* See runtimeComplete and checksumsValid. */ }
+  const checksumsPresent = Boolean(state?.version === 3 && state.runtimeChecksums)
+  const fingerprint = inventory ? runtimeFingerprint(inventory) : null
+  const checksumsValid = state?.version === 3 && state.runtimeChecksums
+    ? fingerprint === runtimeFingerprint(state.runtimeChecksums)
+    : null
   return {
     present: Boolean(state),
     stateVersion: state?.version ?? null,
     hudVersion: state?.hudVersion ?? null,
     hudVersionMatches: state?.hudVersion ? state.hudVersion === HUD_VERSION : null,
     runtimeDirectory,
-    runtimeComplete,
+    runtimeComplete: Boolean(inventory),
     checksumsPresent,
     checksumsValid,
+    fingerprint,
   }
 }
 
@@ -154,13 +135,6 @@ function executablePaths(directory: string): { cli: string, render: string } {
   }
 }
 
-function validateRuntime(directory: string): void {
-  const paths = executablePaths(directory)
-  if (!fs.existsSync(paths.cli) || !fs.existsSync(paths.render)) {
-    throw new Error(`Codex HUD runtime is incomplete: ${directory}`)
-  }
-}
-
 function sameDirectory(left: string, right: string): boolean {
   try {
     return fs.realpathSync.native(left) === fs.realpathSync.native(right)
@@ -171,7 +145,7 @@ function sameDirectory(left: string, right: string): boolean {
 }
 
 function deployRuntime(source: string, target: string, dryRun: boolean): void {
-  validateRuntime(source)
+  runtimeFiles(source)
   if (sameDirectory(source, target)) {
     return
   }
@@ -187,7 +161,7 @@ function deployRuntime(source: string, target: string, dryRun: boolean): void {
   fs.rmSync(backup, { recursive: true, force: true })
   try {
     fs.cpSync(source, staging, { recursive: true, preserveTimestamps: true })
-    validateRuntime(staging)
+    runtimeFiles(staging)
     if (fs.existsSync(target)) {
       fs.renameSync(target, backup)
       movedPrevious = true
@@ -297,15 +271,28 @@ export function runInstall(args: string[]): number {
       }
     }
     const state: InstallState = {
-      version: 2,
+      version: 3,
       realCodex,
       managedFiles,
       runtimeDirectory,
       hudVersion: HUD_VERSION,
-      runtimeChecksums: runtimeChecksums(runtimeDirectory),
+      runtimeChecksums: runtimeFiles(runtimeDirectory),
     }
     fs.writeFileSync(statePath(), `${JSON.stringify(state, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
     output(`Installed Codex HUD commands in ${directory}`)
+  }
+  const live = inspectTmuxWindows()
+  if (dryRun) {
+    const verified = live.windows.filter(window => canRefreshTmuxWindow(window, live.table)).length
+    output(`Would refresh ${verified} verified tmux HUD pane(s); ${live.windows.length - verified} could not be verified.`)
+  }
+  else {
+    const refresh = refreshTmuxWindows(live, runtimeDirectory)
+    const cleanup = reclaimHudState(live)
+    if (live.windows.length)
+      output(`Refreshed ${refresh.refreshed} tmux HUD pane(s); ${refresh.skipped} could not be verified or refreshed.`)
+    if (cleanup.bindings || cleanup.sockets)
+      output(`Removed ${cleanup.bindings} expired binding(s) and ${cleanup.sockets} inactive HUD socket(s).`)
   }
   return 0
 }

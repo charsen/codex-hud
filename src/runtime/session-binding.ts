@@ -1,16 +1,22 @@
 // @env node
+import type { LiveProcess, ProcessIdentity } from './process-identity.js'
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
-import { isSubagentSource, listSessionCandidates } from '../codex/session-finder.js'
+import { resolveOwnedProcessSession } from '../codex/session-endpoint.js'
+import { isSubagentSource, listSessionCandidates, readSessionCandidate } from '../codex/session-finder.js'
 import { getCodexHome, getHudStateDirectory } from '../config/paths.js'
+import { isSameProcess, processAbsent, readProcessTable } from './process-identity.js'
 
+export const BINDING_FILE_PATTERN = /^[0-9a-f]{12}-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.json$/
+const SESSION_ID = /^[\w-]{1,128}$/
+const RECHECK_SESSION_MS = 5_000
 const DISCOVERY_TIMEOUT_MS = 10_000
 export const LATE_DISCOVERY_GRACE_MS = 20_000
 const LOCK_STALE_MS = 30_000
 
-function normalizedPath(value: string): string {
+export function normalizedPath(value: string): string {
   let resolved: string
   try {
     resolved = fs.realpathSync.native(value)
@@ -21,33 +27,18 @@ function normalizedPath(value: string): string {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved
 }
 
+export function isRootInProject(candidate: ReturnType<typeof readSessionCandidate>, cwd: string) {
+  return candidate && !isSubagentSource(candidate.source) && !candidate.parentThreadId && !candidate.agentPath
+    && normalizedPath(candidate.cwd) === normalizedPath(cwd)
+}
+
 function rootSessions(cwd: string, codexHome = getCodexHome()) {
-  const normalizedCwd = normalizedPath(cwd)
-  return listSessionCandidates(codexHome)
-    .filter(candidate => !isSubagentSource(candidate.source))
-    .filter(candidate => normalizedPath(candidate.cwd) === normalizedCwd)
+  return listSessionCandidates(codexHome).filter(candidate => isRootInProject(candidate, cwd))
 }
 
 export function findRootSessionById(cwd: string, sessionId: string, codexHome = getCodexHome()) {
-  return rootSessions(cwd, codexHome).find(candidate => candidate.sessionId === sessionId) ?? null
-}
-
-export async function waitForRootSessionById(
-  cwd: string,
-  sessionId: string,
-  codexHome = getCodexHome(),
-  signal?: AbortSignal,
-): Promise<string | null> {
-  while (true) {
-    if (signal?.aborted) {
-      return null
-    }
-    const session = findRootSessionById(cwd, sessionId, codexHome)
-    if (session) {
-      return session.path
-    }
-    await delay(250, signal)
-  }
+  const candidates = rootSessions(cwd, codexHome).filter(candidate => candidate.sessionId === sessionId)
+  return candidates.length === 1 ? candidates[0]! : null
 }
 
 export type SessionSnapshot = ReadonlyMap<string, number>
@@ -68,20 +59,13 @@ export function findNewRootSession(
   allowModified = false,
   startWindow?: SessionStartWindow,
 ) {
-  return rootSessions(cwd, codexHome)
+  const candidates = rootSessions(cwd, codexHome)
     .filter(candidate => !snapshot.has(candidate.path)
       || (allowModified && candidate.mtimeMs > (snapshot.get(candidate.path) ?? 0)))
     .filter(candidate => !startWindow
       || (candidate.startTime.getTime() >= startWindow.after
         && candidate.startTime.getTime() < startWindow.before))
-    .sort((left, right) => {
-      const leftIsNew = !snapshot.has(left.path)
-      const rightIsNew = !snapshot.has(right.path)
-      if (leftIsNew !== rightIsNew) {
-        return leftIsNew ? -1 : 1
-      }
-      return left.startTime.getTime() - right.startTime.getTime()
-    })[0] ?? null
+  return candidates.length === 1 ? candidates[0]! : null
 }
 
 export function createSessionBindingPath(cwd: string, env: NodeJS.ProcessEnv = process.env): string {
@@ -89,35 +73,225 @@ export function createSessionBindingPath(cwd: string, env: NodeJS.ProcessEnv = p
   return path.join(getHudStateDirectory(env), 'bindings', `${digest}-${randomUUID()}.json`)
 }
 
+interface ThreadBinding {
+  id: string
+  source: 'resume' | 'manual' | 'process' | 'launch' | 'legacy'
+  confirmedAt: number
+}
+
 export interface SessionBinding {
   rolloutPath: string | null
   codexPid: number | null
+  owner?: ProcessIdentity
+  codex?: ProcessIdentity
+  cwd?: string
+  thread?: ThreadBinding
 }
 
-/**
- * Written once right after Codex is spawned so the HUD can identify the process
- * before Codex creates a rollout, then again with the rollout once it appears.
- */
-export function writeSessionBinding(bindingPath: string, rolloutPath: string | null, codexPid?: number | null): void {
-  fs.mkdirSync(path.dirname(bindingPath), { recursive: true, mode: 0o700 })
-  const temporaryPath = `${bindingPath}.${process.pid}.tmp`
-  const payload = { ...(rolloutPath ? { rolloutPath } : {}), ...(codexPid ? { codexPid } : {}) }
-  fs.writeFileSync(temporaryPath, `${JSON.stringify(payload)}\n`, { mode: 0o600 })
-  fs.renameSync(temporaryPath, bindingPath)
+function object(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null
 }
 
-export function readSessionBinding(bindingPath: string): SessionBinding {
+function pid(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+}
+
+function identity(value: unknown): ProcessIdentity | undefined {
+  const record = object(value)
+  if (record && pid(record.pid) && typeof record.birth === 'string' && /^\d+(?::\d+)?$/.test(record.birth))
+    return { pid: record.pid, birth: record.birth }
+}
+
+export function readSessionBinding(bindingPath: string): SessionBinding | null {
   try {
-    const value = JSON.parse(fs.readFileSync(bindingPath, 'utf8')) as { rolloutPath?: unknown, codexPid?: unknown }
-    return {
-      rolloutPath: typeof value.rolloutPath === 'string' && fs.existsSync(value.rolloutPath)
-        ? value.rolloutPath
-        : null,
-      codexPid: typeof value.codexPid === 'number' && Number.isInteger(value.codexPid) ? value.codexPid : null,
+    const stat = fs.lstatSync(bindingPath)
+    if (!stat.isFile() || stat.size > 16 * 1024 || (process.getuid && stat.uid !== process.getuid()))
+      return null
+    const value = object(JSON.parse(fs.readFileSync(bindingPath, 'utf8')))
+    if (!value)
+      return null
+    const binding: SessionBinding = {
+      rolloutPath: typeof value.rolloutPath === 'string' && path.isAbsolute(value.rolloutPath) ? value.rolloutPath : null,
+      codexPid: pid(value.codexPid) ? value.codexPid : null,
     }
+    if (value.version === 2) {
+      const owner = identity(value.owner)
+      const codex = identity(value.codex)
+      if (!owner || !codex || codex.pid !== binding.codexPid || typeof value.cwd !== 'string' || !path.isAbsolute(value.cwd))
+        return null
+      binding.owner = owner
+      binding.codex = codex
+      binding.cwd = value.cwd
+      const thread = object(value.thread)
+      if (thread && typeof thread.id === 'string' && SESSION_ID.test(thread.id)
+        && (thread.source === 'resume' || thread.source === 'manual' || thread.source === 'process' || thread.source === 'launch' || thread.source === 'legacy')
+        && typeof thread.confirmedAt === 'number' && Number.isFinite(thread.confirmedAt)) {
+        binding.thread = { id: thread.id, source: thread.source, confirmedAt: thread.confirmedAt }
+      }
+    }
+    else if (value.version !== undefined) {
+      return null
+    }
+    return binding
   }
   catch {
-    return { rolloutPath: null, codexPid: null }
+    return null
+  }
+}
+
+export function writeSessionBinding(bindingPath: string, binding: SessionBinding): void {
+  fs.mkdirSync(path.dirname(bindingPath), { recursive: true, mode: 0o700 })
+  const temporaryPath = `${bindingPath}.${process.pid}.${randomUUID()}.tmp`
+  const payload = binding.owner && binding.codex ? { version: 2, ...binding } : binding
+  try {
+    fs.writeFileSync(temporaryPath, `${JSON.stringify(payload)}\n`, { mode: 0o600, flag: 'wx' })
+    fs.renameSync(temporaryPath, bindingPath)
+  }
+  finally {
+    fs.rmSync(temporaryPath, { force: true })
+  }
+}
+
+// Serialize manual updates and renderer discoveries. Recheck the binding
+// after acquiring the lock so a previously committed manual choice wins.
+export function updateSessionBinding(
+  bindingPath: string,
+  expected: SessionBinding | null,
+  binding: SessionBinding,
+): boolean {
+  const lock = `${bindingPath}.lock`
+  try {
+    fs.mkdirSync(lock, { mode: 0o700 })
+  }
+  catch {
+    return false
+  }
+  try {
+    if (JSON.stringify(readSessionBinding(bindingPath)) !== JSON.stringify(expected))
+      return false
+    writeSessionBinding(bindingPath, binding)
+    return true
+  }
+  finally {
+    fs.rmdirSync(lock)
+  }
+}
+
+export type BindingReason = 'bound' | 'binding-missing' | 'process-unverified' | 'process-exited' | 'process-replaced'
+  | 'project-mismatch' | 'rollout-missing' | 'thread-unverified' | 'thread-ambiguous' | 'thread-in-other-window'
+
+export interface LiveBinding {
+  reason: BindingReason
+  process: LiveProcess | null
+  binding: SessionBinding | null
+  rolloutPath: string | null
+}
+
+export function verifiedBindingProcess(binding: SessionBinding, table: ReadonlyMap<number, LiveProcess> | null) {
+  if (!binding.codex || !binding.owner || !table)
+    return { reason: 'process-unverified', live: null } as const
+  const child = table.get(binding.codex.pid)
+  const owner = table.get(binding.owner.pid)
+  if (!child || !owner) {
+    const dead = (!child && processAbsent(binding.codex.pid)) || (!owner && processAbsent(binding.owner.pid))
+    return { reason: dead ? 'process-exited' : 'process-unverified', live: null } as const
+  }
+  if (!isSameProcess(binding.codex, child) || !isSameProcess(binding.owner, owner) || child.parentPid !== owner.pid)
+    return { reason: 'process-replaced', live: null } as const
+  return { reason: 'bound', live: child } as const
+}
+
+export function claimedByAnotherWindow(bindingPath: string, sessionId: string, cwd: string, env: NodeJS.ProcessEnv): boolean {
+  const directory = path.join(getHudStateDirectory(env), 'bindings')
+  try {
+    for (const name of fs.readdirSync(directory)) {
+      if (!BINDING_FILE_PATTERN.test(name))
+        continue
+      const other = path.join(directory, name)
+      if (path.resolve(other) === path.resolve(bindingPath))
+        continue
+      const binding = readSessionBinding(other)
+      if (!binding?.codexPid)
+        continue
+      if (!binding.owner && binding.rolloutPath) {
+        const previous = readSessionCandidate(binding.rolloutPath)
+        const filenameId = path.basename(binding.rolloutPath).match(/-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$/i)?.[1]
+        if (previous ? previous.sessionId !== sessionId || !isRootInProject(previous, cwd) : filenameId !== sessionId)
+          continue
+        const stat = fs.lstatSync(other, { throwIfNoEntry: false })
+        const live = readProcessTable([binding.codexPid])?.get(binding.codexPid)
+        if (stat && !processAbsent(binding.codexPid) && (!live || live.startedAt <= stat.mtimeMs))
+          return true
+        continue
+      }
+      if (!binding.thread || binding.thread.id !== sessionId || binding.cwd !== cwd || !binding.codex || !binding.owner)
+        continue
+      const table = readProcessTable([binding.codex.pid, binding.owner.pid])
+      const { reason } = verifiedBindingProcess(binding, table)
+      if (reason !== 'process-exited' && reason !== 'process-replaced')
+        return true
+    }
+  }
+  catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ENOENT'
+  }
+  return false
+}
+
+export function createLiveBindingResolver(bindingPath: string, cwd: string, env = process.env) {
+  cwd = normalizedPath(cwd)
+  let lastVerified: SessionBinding | null = null
+  let lastCheckedAt = Number.NEGATIVE_INFINITY
+  let lastEvidence: ReturnType<typeof resolveOwnedProcessSession> = null
+  let lastCodexBirth: string | undefined
+  return (options: { now?: number, recover?: SessionBinding | null, write?: boolean, table?: ReadonlyMap<number, LiveProcess> | null } = {}): LiveBinding => {
+    const stored = readSessionBinding(bindingPath)
+    let binding = stored?.owner ? stored : options.recover ?? (!stored ? lastVerified : null)
+    if (!binding)
+      return { reason: stored ? 'process-unverified' : 'binding-missing', binding: stored, process: null, rolloutPath: null }
+    if (binding.cwd !== cwd)
+      return { reason: 'project-mismatch', binding, process: null, rolloutPath: null }
+    const table = options.table !== undefined
+      ? options.table
+      : readProcessTable([binding.owner!.pid, binding.codex!.pid])
+    const { reason, live } = verifiedBindingProcess(binding, table)
+    if (!live) {
+      lastVerified = null
+      return { reason, binding, process: null, rolloutPath: null }
+    }
+    lastVerified = binding
+    const now = options.now ?? Date.now()
+    if (lastCodexBirth !== binding.codex!.birth || now - lastCheckedAt >= RECHECK_SESSION_MS) {
+      lastCodexBirth = binding.codex!.birth
+      lastCheckedAt = now
+      lastEvidence = resolveOwnedProcessSession(live, cwd, env, options.table)
+    }
+    let thread = binding.thread
+    if (lastEvidence && lastEvidence.status === 'confirmed' && (!thread
+      || (lastEvidence.source === 'tui' && lastEvidence.observedAt > thread.confirmedAt && lastEvidence.sessionId !== thread.id))) {
+      if (claimedByAnotherWindow(bindingPath, lastEvidence.sessionId, cwd, env))
+        return { reason: 'thread-in-other-window', binding, process: live, rolloutPath: null }
+      thread = { id: lastEvidence.sessionId, source: 'process', confirmedAt: lastEvidence.observedAt }
+      binding = { ...binding, rolloutPath: lastEvidence.rolloutPath, thread }
+    }
+    if (!thread) {
+      if (options.write && binding !== stored)
+        updateSessionBinding(bindingPath, stored, binding)
+      return { reason: lastEvidence?.status === 'ambiguous' ? 'thread-ambiguous' : 'thread-unverified', binding, process: live, rolloutPath: null }
+    }
+    const supplied = binding.rolloutPath ? readSessionCandidate(binding.rolloutPath) : null
+    const current = supplied?.sessionId === thread.id && isRootInProject(supplied, cwd) ? supplied : null
+    const rollout = current ?? findRootSessionById(cwd, thread.id, getCodexHome(env))
+    if (rollout && claimedByAnotherWindow(bindingPath, thread.id, cwd, env))
+      return { reason: 'thread-in-other-window', binding, process: live, rolloutPath: null }
+    if (options.write && (binding !== stored || (rollout?.path ?? null) !== binding.rolloutPath)) {
+      const updated = { ...binding, rolloutPath: rollout?.path ?? null }
+      if (updateSessionBinding(bindingPath, stored, updated))
+        lastVerified = updated
+      else
+        return { reason: 'thread-unverified', binding: readSessionBinding(bindingPath), process: live, rolloutPath: null }
+    }
+    return { reason: rollout ? 'bound' : 'rollout-missing', binding, process: live, rolloutPath: rollout?.path ?? null }
   }
 }
 
@@ -135,22 +309,25 @@ export function sessionClaimGuard(cwd: string, bindingPath: string, env: NodeJS.
       return !competingLaunchObserved && (error as NodeJS.ErrnoException).code === 'ENOENT'
     }
     let claimedByOther = false
+    const proposedId = rolloutPath ? readSessionCandidate(rolloutPath)?.sessionId : null
     for (const entry of entries) {
       const otherPath = path.join(directory, entry)
       if (path.resolve(otherPath) === path.resolve(bindingPath))
         continue
       const other = readSessionBinding(otherPath)
-      if (rolloutPath && other.rolloutPath && normalizedPath(other.rolloutPath) === normalizedPath(rolloutPath))
+      if (!other?.codexPid)
+        continue
+      const table = readProcessTable([other.codexPid, ...(other.owner ? [other.owner.pid] : [])])
+      const reason = verifiedBindingProcess(other, table).reason
+      if (reason === 'process-exited' || reason === 'process-replaced' || processAbsent(other.codexPid))
+        continue
+      // Legacy live processes without verified ownership are deliberately
+      // treated as competitors, never as positive thread evidence.
+      if (!other.thread && (!other.rolloutPath || !fs.existsSync(other.rolloutPath)))
+        competingLaunchObserved = true
+      if ((proposedId && other.thread?.id === proposedId)
+        || (rolloutPath && other.rolloutPath && normalizedPath(other.rolloutPath) === normalizedPath(rolloutPath))) {
         claimedByOther = true
-      if (!other.rolloutPath && other.codexPid && other.codexPid > 0) {
-        try {
-          process.kill(other.codexPid, 0)
-          competingLaunchObserved = true
-        }
-        catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ESRCH')
-            competingLaunchObserved = true
-        }
       }
     }
     // Once two unresolved launches overlap, later completion/death cannot prove

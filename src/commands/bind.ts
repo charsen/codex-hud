@@ -2,7 +2,16 @@
 import fs from 'node:fs'
 import process from 'node:process'
 import { getCodexHome } from '../config/paths.js'
-import { findRootSessionById, readSessionBinding, writeSessionBinding } from '../runtime/session-binding.js'
+import { inspectTmuxWindows } from '../runtime/managed-windows.js'
+import { readProcessTable } from '../runtime/process-identity.js'
+import {
+  claimedByAnotherWindow,
+  findRootSessionById,
+  normalizedPath,
+  readSessionBinding,
+  updateSessionBinding,
+  verifiedBindingProcess,
+} from '../runtime/session-binding.js'
 
 /** Explicit identity is required: cwd/mtime cannot identify a shared-server TUI. */
 export function runBind(args: string[], env: NodeJS.ProcessEnv = process.env): number {
@@ -32,11 +41,24 @@ export function runBind(args: string[], env: NodeJS.ProcessEnv = process.env): n
   if (!session) {
     throw new Error('The requested root session was not found in this project.')
   }
-  const binding = readSessionBinding(bindingPath)
-  if (!binding.codexPid || binding.codexPid <= 0) {
-    throw new Error('The binding has no valid Codex process; refusing to replace it.')
+  const previous = readSessionBinding(bindingPath)
+  const inventory = previous?.owner ? null : inspectTmuxWindows(env)
+  const recovery = inventory?.windows.find(window => window.bindingPath === bindingPath)?.recovery
+  const binding = previous?.owner ? previous : recovery
+  const table = binding?.owner && binding.codex ? readProcessTable([binding.owner.pid, binding.codex.pid]) : null
+  if (!binding || !verifiedBindingProcess(binding, table).live || binding.cwd !== normalizedPath(cwd)) {
+    throw new Error('The binding has no verified live Codex process in this project.')
   }
-  writeSessionBinding(bindingPath, session.path, binding.codexPid)
+  if (claimedByAnotherWindow(bindingPath, sessionId, binding.cwd, env)) {
+    throw new Error('The root session is already bound to another live HUD window.')
+  }
+  if (!updateSessionBinding(bindingPath, previous, {
+    ...binding,
+    rolloutPath: session.path,
+    thread: { id: sessionId, source: 'manual', confirmedAt: Date.now() },
+  })) {
+    throw new Error('The binding changed during repair. Run bind again.')
+  }
   process.stdout.write(`HUD bound to session ${session.sessionId}.\n`)
   return 0
 }

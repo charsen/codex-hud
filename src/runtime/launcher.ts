@@ -6,6 +6,7 @@ import { constants } from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
+import { readSessionCandidate } from '../codex/session-finder.js'
 import { getCodexHome } from '../config/paths.js'
 import {
   closeCmuxHud,
@@ -15,6 +16,7 @@ import {
   launchCmuxHud,
 } from './cmux.js'
 import { codexExitMessage, recordHudLaunchFailure } from './diagnostics.js'
+import { readProcessTable } from './process-identity.js'
 import { findExecutable } from './process.js'
 import {
   acquireSessionDiscoveryLock,
@@ -22,11 +24,12 @@ import {
   findLateRootSession,
   findRootSessionById,
   LATE_DISCOVERY_GRACE_MS,
+  normalizedPath,
   readSessionBinding,
   sessionClaimGuard,
   snapshotRootSessions,
+  updateSessionBinding,
   waitForNewRootSession,
-  waitForRootSessionById,
   writeSessionBinding,
 } from './session-binding.js'
 import {
@@ -353,114 +356,83 @@ export async function runCodexChild(
     waitForTmuxClient(sessionName)
   }
   const codexHome = getCodexHome(env)
-  const requestedSessionId = explicitResumeSessionId(args)
-  const requestedSession = bindingPath && requestedSessionId
-    ? findRootSessionById(cwd, requestedSessionId, codexHome)
-    : null
-  const release = bindingPath && !requestedSessionId ? await acquireSessionDiscoveryLock(cwd, env) : null
+  const requestedSessionId = bindingPath ? explicitResumeSessionId(args) : null
+  // The shared server sometimes owns the thread. A dedicated new launch can
+  // claim one unique root from its guarded startup window, once only.
+  const release = bindingPath && !isResumeInvocation(args) ? await acquireSessionDiscoveryLock(cwd, env) : null
   const snapshot = release ? snapshotRootSessions(cwd, codexHome) : null
-  const allowModifiedSession = isResumeInvocation(args)
-  const childStartedAt = Date.now()
+  const startedAt = Date.now()
   const child = spawn(codex, args, { cwd, stdio: 'inherit', env })
-  if (bindingPath && child.pid) {
-    // Codex only writes a rollout once the user sends a message, so publish the
-    // process now: until then it is the HUD's only handle on this session.
-    writeSessionBinding(bindingPath, requestedSession?.path ?? null, child.pid)
-  }
-  const discoveryController = new AbortController()
-  let childExited = false
+  const controller = new AbortController()
   const exitCodePromise = new Promise<number>((resolve) => {
-    const finish = (code: number): void => {
-      childExited = true
-      discoveryController.abort()
+    const finish = (code: number) => {
+      controller.abort()
       resolve(code)
     }
     child.once('error', () => finish(1))
     child.once('exit', (code, signal) => finish(code ?? (signal ? 128 + constants.signals[signal] : 1)))
   })
-  if (bindingPath && requestedSessionId && !requestedSession) {
-    // An explicit resume target is authoritative even before its rollout appears.
-    // Never substitute another session just because its file was updated.
-    const rolloutPath = await waitForRootSessionById(cwd, requestedSessionId, codexHome, discoveryController.signal)
-    if (rolloutPath) {
-      writeSessionBinding(bindingPath, rolloutPath, child.pid)
+  if (bindingPath && child.pid) {
+    const table = readProcessTable([process.pid, child.pid])
+    const owner = table?.get(process.pid)
+    const processIdentity = table?.get(child.pid)
+    // Publish the launch even before Codex creates a rollout. Only an
+    // explicit resume can authoritatively name a root at this point.
+    if (owner && processIdentity && processIdentity.parentPid === owner.pid) {
+      const requested = requestedSessionId ? findRootSessionById(cwd, requestedSessionId, codexHome) : null
+      try {
+        writeSessionBinding(bindingPath, {
+          cwd: normalizedPath(cwd),
+          owner: { pid: owner.pid, birth: owner.birth },
+          codex: { pid: processIdentity.pid, birth: processIdentity.birth },
+          codexPid: processIdentity.pid,
+          rolloutPath: requested?.path ?? null,
+          thread: requestedSessionId ? { id: requestedSessionId, source: 'resume', confirmedAt: startedAt } : undefined,
+        })
+      }
+      catch {
+        // A HUD state write must leave the Codex process running.
+      }
     }
   }
-  if (bindingPath && snapshot && release) {
-    const canClaim = allowModifiedSession ? undefined : sessionClaimGuard(cwd, bindingPath, env)
-    let rolloutPath: string | null = null
-    let discoveryEndedAt = childStartedAt
+  if (bindingPath && release && snapshot) {
+    const canClaim = sessionClaimGuard(cwd, bindingPath, env)
+    const accept = (rolloutPath: string) => {
+      const binding = readSessionBinding(bindingPath)
+      const root = readSessionCandidate(rolloutPath)
+      if (!binding?.owner || binding.thread || !root || !canClaim(rolloutPath))
+        return false
+      return updateSessionBinding(bindingPath, binding, {
+        ...binding,
+        rolloutPath,
+        thread: { id: root.sessionId, source: 'launch', confirmedAt: Date.now() },
+      })
+    }
+    const startWindow = { after: startedAt, before: startedAt + 10_000 }
     try {
-      rolloutPath = await waitForNewRootSession(
-        cwd,
-        snapshot,
-        codexHome,
-        // Shared app-server startup can take several seconds before the rollout
-        // appears, and its logs are not owned by the spawned TUI process.
-        10_000,
-        discoveryController.signal,
-        allowModifiedSession,
-        allowModifiedSession ? undefined : { after: childStartedAt, before: Number.POSITIVE_INFINITY },
-        canClaim,
-      )
-      if (!rolloutPath && childExited) {
-        rolloutPath = await waitForNewRootSession(
-          cwd,
-          snapshot,
-          codexHome,
-          250,
-          undefined,
-          allowModifiedSession,
-          allowModifiedSession ? undefined : { after: childStartedAt, before: Number.POSITIVE_INFINITY },
-          canClaim,
-        )
-      }
-      // The renderer or an explicit bind may have resolved the window first.
-      const bound = readSessionBinding(bindingPath).rolloutPath
-      if (bound)
-        rolloutPath = bound
-      else if (rolloutPath)
-        writeSessionBinding(bindingPath, rolloutPath, child.pid)
+      const early = await waitForNewRootSession(cwd, snapshot, codexHome, 10_000, controller.signal, false, startWindow, canClaim)
+      if (early && !controller.signal.aborted)
+        accept(early)
     }
     finally {
-      discoveryEndedAt = Date.now()
       release()
     }
-    // The shared server can defer the rollout until the first user message.
-    // Keep watching without blocking another launch. Only accept threads started
-    // while we held the discovery lock, so a later launch cannot be borrowed.
-    while (!rolloutPath) {
-      if (childExited || allowModifiedSession) {
+    while (!controller.signal.aborted && !readSessionBinding(bindingPath)?.thread && canClaim()) {
+      const early = await waitForNewRootSession(cwd, snapshot, codexHome, 1_000, controller.signal, false, startWindow, canClaim)
+      if (controller.signal.aborted)
         break
-      }
-      rolloutPath = await waitForNewRootSession(
-        cwd,
-        snapshot,
-        codexHome,
-        1_000,
-        discoveryController.signal,
-        false,
-        { after: childStartedAt, before: discoveryEndedAt },
-        canClaim,
-      )
-      if (readSessionBinding(bindingPath).rolloutPath)
+      if (early && accept(early))
         break
-      if (!rolloutPath && !childExited && Date.now() >= discoveryEndedAt + LATE_DISCOVERY_GRACE_MS) {
-        const late = findLateRootSession(cwd, snapshot, codexHome, {
-          after: childStartedAt,
-          before: discoveryEndedAt + LATE_DISCOVERY_GRACE_MS,
-        })
-        if (late && canClaim?.(late.path))
-          rolloutPath = late.path
-      }
-      if (rolloutPath) {
-        writeSessionBinding(bindingPath, rolloutPath, child.pid)
+      if (Date.now() >= startWindow.before + LATE_DISCOVERY_GRACE_MS) {
+        const late = findLateRootSession(cwd, snapshot, codexHome, { ...startWindow, before: startWindow.before + LATE_DISCOVERY_GRACE_MS })
+        if (late && accept(late.path))
+          break
       }
     }
   }
   const exitCode = await exitCodePromise
   if (bindingPath) {
-    fs.rmSync(bindingPath, { force: true })
+    removeFile(bindingPath)
   }
   // The foreground launcher needs the tmux pane's exit status before teardown.
   if (sessionName && env.TMUX && !waitForClient) {

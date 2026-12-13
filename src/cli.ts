@@ -4,20 +4,20 @@ import fs from 'node:fs'
 import path from 'node:path'
 // @env node
 import process from 'node:process'
-import { refreshAccountUsage, selectAccountUsage } from './codex/account-usage.js'
+import { inspectAccountUsage, refreshAccountUsage, selectAccountUsage } from './codex/account-usage.js'
 import { resolveUsageData } from './codex/external-usage.js'
 import {
   inspectLoggedRateLimitTargets,
   persistRolloutRateLimits,
   readLatestLoggedRateLimits,
 } from './codex/log-rate-limits.js'
-import { evaluateUsageTrust } from './codex/rate-limits.js'
 import { RolloutParser } from './codex/rollout-parser.js'
 import { findCodexLogDatabase, inspectCodexLogSchema, resolveSessionEndpoint } from './codex/session-endpoint.js'
 import { findActiveSession } from './codex/session-finder.js'
-import { hasTrustedOpenAiAuth } from './collectors/session-metadata.js'
+import { resolveUsageAccess } from './collectors/session-metadata.js'
 import { runBind } from './commands/bind.js'
 import { runConfigure } from './commands/configure.js'
+import { diagnoseWindows } from './commands/doctor-windows.js'
 import { inspectManagedInstall, runInstall, runUninstall } from './commands/install.js'
 import { runSetup } from './commands/setup.js'
 import { loadConfig } from './config/load.js'
@@ -182,17 +182,18 @@ async function main(args = process.argv.slice(2)): Promise<void> {
   if (command === 'doctor') {
     const cwdIndex = args.indexOf('--cwd')
     const cwd = cwdIndex >= 0 && args[cwdIndex + 1] ? args[cwdIndex + 1] : process.cwd()
-    const session = findActiveSession({ cwd })
     const config = loadConfig()
+    const managedInstall = inspectManagedInstall()
+    const live = diagnoseWindows(managedInstall, config.config, cwd)
+    const session = live.selected?.rolloutPath
+      ? { path: live.selected.rolloutPath, sessionId: live.selected.sessionId }
+      : live.suppressProjectPreview ? null : findActiveSession({ cwd })
     const parser = new RolloutParser({ captureConversationBodies: false })
     parser.setFile(session?.path ?? null)
     const parsed = parser.parse()
     const endpoint = parsed.session ? resolveSessionEndpoint(parsed.session.id) : null
-    const usageTrust = evaluateUsageTrust(
-      endpoint?.url ?? null,
-      hasTrustedOpenAiAuth(parsed.session, process.env),
-    )
-    if (usageTrust.trusted) {
+    const usageTrust = resolveUsageAccess(endpoint?.url ?? null, parsed.session)
+    if (usageTrust.trusted && !live.selected) {
       persistRolloutRateLimits(
         parsed.usage,
         parsed.usageObservedAt,
@@ -202,10 +203,10 @@ async function main(args = process.argv.slice(2)): Promise<void> {
     const loggedSnapshot = usageTrust.trusted && usageTrust.effectiveEndpoint
       ? readLatestLoggedRateLimits(process.env, Date.now(), usageTrust.effectiveEndpoint)
       : null
-    const accountUsage = config.config.display.showUsage && usageTrust.trusted
-      ? await refreshAccountUsage(usageTrust.effectiveEndpoint)
+    const accountUsage = config.config.display.showUsage && usageTrust.accountEndpoint
+      ? live.selected ? inspectAccountUsage(usageTrust.accountEndpoint) : await refreshAccountUsage(usageTrust.accountEndpoint)
       : null
-    const nativeUsage = usageTrust.trusted ? selectAccountUsage(parsed.usage, loggedSnapshot?.usage ?? null, accountUsage) : null
+    const nativeUsage = selectAccountUsage(parsed.usage, loggedSnapshot?.usage ?? null, accountUsage, usageTrust)
     const resolvedUsage = resolveUsageData(nativeUsage, {
       ...config.config.display,
       externalUsageWritePath: '',
@@ -219,11 +220,10 @@ async function main(args = process.argv.slice(2)): Promise<void> {
       : resolvedUsage ? 'external-snapshot' : null
     const usageHiddenReason = !config.config.display.showUsage
       ? 'display-disabled'
-      : parsed.usage && !usageTrust.trusted
-        ? usageTrust.reason
-        : !resolvedUsage ? 'no-fresh-usage-observation' : null
+      : !resolvedUsage && parsed.usage && !usageTrust.trusted
+          ? usageTrust.reason
+          : !resolvedUsage ? 'no-fresh-usage-observation' : null
     const pluginManifest = installedPluginManifest()
-    const managedInstall = inspectManagedInstall()
     const codex = findExecutable('codex')
     const cmux = findExecutable('cmux')
     const tmux = findExecutable('tmux')
@@ -251,8 +251,8 @@ async function main(args = process.argv.slice(2)): Promise<void> {
       configValid: config.error === null,
       configError: config.error?.message ?? null,
       activeSession: session?.path ?? null,
-      sessionId: session?.sessionId ?? null,
-      sessionParsed: parsed.session?.id === session?.sessionId,
+      sessionId: session?.sessionId ?? live.selected?.sessionId ?? null,
+      sessionParsed: Boolean(session && parsed.session?.id === session.sessionId),
       model: parsed.session?.model ?? null,
       codexLogDatabase: findCodexLogDatabase(),
       codexLogSchema: inspectCodexLogSchema(),
@@ -262,15 +262,15 @@ async function main(args = process.argv.slice(2)): Promise<void> {
       usage: {
         visible: Boolean(config.config.display.showUsage && resolvedUsage),
         source: usageSource,
-        trust: usageTrust.reason,
-        trusted: usageTrust.trusted,
+        trust: !usageTrust.trusted && nativeUsage?.source === 'account' ? 'chatgpt-account' : usageTrust.reason,
+        trusted: usageTrust.trusted || nativeUsage?.source === 'account',
         effectiveEndpoint: usageTrust.effectiveEndpoint,
         rolloutObservedAt: parsed.usageObservedAt?.toISOString() ?? null,
         loggedObservedAt: loggedSnapshot?.observedAt.toISOString() ?? null,
         observedAt: nativeUsage?.observedAt?.toISOString() ?? null,
         accountRefreshEnabled: accountUsage?.enabled ?? false,
         accountAttemptedAt: accountUsage?.attemptedAt?.toISOString() ?? null,
-        accountRefreshFailed: accountUsage?.failed ?? false,
+        accountRefreshFailed: live.selected?.usage.refreshFailed ?? accountUsage?.failed ?? false,
         hiddenReason: usageHiddenReason,
         windows: [resolvedUsage?.primary, resolvedUsage?.secondary, resolvedUsage?.individual]
           .flatMap(window => window
@@ -281,6 +281,8 @@ async function main(args = process.argv.slice(2)): Promise<void> {
                 resetAt: window.resetAt?.toISOString() ?? null,
               }]
             : []),
+        ...live.selected?.usage,
+        measurement: live.selected?.usageSource ?? 'project-preview',
       },
       contextCalculation: parsed.context
         ? { source: 'rollout-estimate', baselineTokens: 12_000 }
@@ -295,6 +297,9 @@ async function main(args = process.argv.slice(2)): Promise<void> {
       pluginInstalled: Boolean(pluginManifest),
       managedInstall: managedInstall.present,
       managedInstallDetails: managedInstall,
+      windows: live.windows,
+      inactiveHudSockets: live.inactiveSockets,
+      selectedWindow: live.selected?.bindingPath ?? null,
       terminal: {
         tty: Boolean(process.stdout.isTTY),
         color: !process.env.NO_COLOR,
@@ -323,6 +328,13 @@ async function main(args = process.argv.slice(2)): Promise<void> {
       console.log(`Session endpoint: ${report.sessionEndpoint ?? 'unknown'}${report.sessionEndpointSource ? ` (${report.sessionEndpointSource})` : ''}`)
       console.log(`Usage: ${report.usage.visible ? report.usage.source ?? 'available' : `hidden (${report.usage.hiddenReason})`} · trust ${report.usage.trust}`)
       console.log(`Managed runtime: ${report.managedInstallDetails.runtimeComplete ? 'complete' : 'incomplete'} · version ${report.managedInstallDetails.hudVersionMatches === null ? 'unavailable' : report.managedInstallDetails.hudVersionMatches ? 'ok' : 'mismatch'} · checksums ${report.managedInstallDetails.checksumsValid === null ? 'unavailable' : report.managedInstallDetails.checksumsValid ? 'ok' : 'mismatch'}`)
+      console.log(`Managed HUD windows: ${report.windows.length} · inactive sockets: ${report.inactiveHudSockets}`)
+      for (const window of report.windows) {
+        const usage = window.usage.visible
+          ? window.usage.windows.map(quota => `${quota.label} ${quota.percent ?? 'unknown'}%`).join(', ')
+          : `hidden (${window.usage.hiddenReason})`
+        console.log(`  ${window.backend} ${window.pane} · ${window.current ? 'current · ' : ''}${window.cwd} · ${window.binding} · v${window.hudVersion ?? '?'} (${window.runtimeStatus}) · ${usage}`)
+      }
       if (report.shimRecursion)
         console.log('Warning: Codex executable resolves to the Codex HUD CLI itself.')
       if (report.codexControlSocket === 'dangling')

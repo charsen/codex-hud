@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -5,10 +6,12 @@ import process from 'node:process'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { runRenderCli } from './render-cli.js'
 import { visibleWidth } from './render/format.js'
-import { writeSessionBinding } from './runtime/session-binding.js'
+import { readProcessTable } from './runtime/process-identity.js'
+import { normalizedPath, writeSessionBinding } from './runtime/session-binding.js'
 
 let home: string
 let output: string
+let child: ReturnType<typeof spawn>
 let shutdown: (() => void) | undefined
 let originalTerminationListeners: Array<(signal: 'SIGTERM') => void>
 
@@ -26,6 +29,7 @@ function session(name: string): string {
 beforeEach(() => {
   home = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-render-binding-'))
   output = ''
+  child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
   shutdown = undefined
   originalTerminationListeners = process.listeners('SIGTERM')
   vi.stubEnv('CODEX_HOME', home)
@@ -44,6 +48,7 @@ beforeEach(() => {
 
 afterEach(() => {
   shutdown?.()
+  child?.kill()
   if (shutdown) {
     for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const)
       process.off(signal, shutdown)
@@ -57,16 +62,30 @@ async function start(args: string[]): Promise<void> {
   shutdown = process.listeners('SIGTERM').find(listener => !originalTerminationListeners.includes(listener)) as (() => void) | undefined
 }
 
+function bind(file: string, rollout: string, id: string) {
+  const table = readProcessTable([process.pid, child.pid!])
+  const owner = table!.get(process.pid)!
+  const codex = table!.get(child.pid!)!
+  writeSessionBinding(file, {
+    cwd: normalizedPath(home),
+    codexPid: codex.pid,
+    owner: { pid: owner.pid, birth: owner.birth },
+    codex: { pid: codex.pid, birth: codex.birth },
+    rolloutPath: rollout,
+    thread: { id, confirmedAt: Date.now(), source: 'manual' },
+  })
+}
+
 describe('running renderer session binding', () => {
   it('follows binding replacement and preserves it through temporary missing metadata', async () => {
     const binding = path.join(home, 'binding.json')
     const first = session('model-first')
     const second = session('model-second')
-    writeSessionBinding(binding, first, 4242)
+    bind(binding, first, 'model-first')
     await start(['--session-binding', binding])
     expect(output).toContain('model-first')
     output = ''
-    writeSessionBinding(binding, second, 4242)
+    bind(binding, second, 'model-second')
     await vi.waitFor(() => expect(output).toContain('model-second'), { timeout: 3000 })
     fs.unlinkSync(binding)
     output = ''
@@ -92,7 +111,7 @@ describe('running renderer session binding', () => {
   it('keeps an explicit --session pinned when the binding points elsewhere', async () => {
     const binding = path.join(home, 'binding.json')
     const pinned = session('model-pinned')
-    writeSessionBinding(binding, session('model-foreign'), 4242)
+    bind(binding, session('model-foreign'), 'model-foreign')
     await start(['--session', pinned, '--session-binding', binding])
     expect(output).toContain('model-pinned')
     expect(output).not.toContain('model-foreign')

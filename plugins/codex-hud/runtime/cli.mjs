@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-import { $ as getConfigPath, A as RolloutParser, B as evaluateUsageTrust, C as readSessionBinding, D as waitForRootSessionById, E as waitForNewRootSession, F as readConfiguredExternalUsage, G as hasTrustedOpenAiAuth, H as findExecutable, I as resolveUsageData, J as isOfficialOpenAIEndpoint, K as findCodexLogDatabase, M as persistRolloutRateLimits, N as readLatestLoggedRateLimits, O as writeSessionBinding, Q as getCodexHome, R as refreshAccountUsage, S as findRootSessionById, T as snapshotRootSessions, U as shellCommand, V as HUD_VERSION, W as shellQuote, Z as resolveSessionEndpoint, _ as DEFAULT_GENERAL_EXTERNAL_USAGE_QUERY, b as createSessionBindingPath, c as renderHud, et as getHudStateDirectory, f as loadConfig, g as DEFAULT_CONFIG, h as rawConfigVersion, j as inspectLoggedRateLimitTargets, k as findActiveSession, m as applyConfigMigrations, q as inspectCodexLogSchema, t as buildHudState, tt as getLegacyStateDirectory, v as LATE_DISCOVERY_GRACE_MS, w as sessionClaimGuard, x as findLateRootSession, y as acquireSessionDiscoveryLock, z as selectAccountUsage } from "./state-DkACdgED.mjs";
+import { $ as readLatestLoggedRateLimits, B as normalizedPath, C as createTmuxRunner, F as claimedByAnotherWindow, G as verifiedBindingProcess, H as sessionClaimGuard, I as createLiveBindingResolver, J as findActiveSession, K as waitForNewRootSession, L as createSessionBindingPath, M as BINDING_FILE_PATTERN, N as LATE_DISCOVERY_GRACE_MS, P as acquireSessionDiscoveryLock, Q as persistRolloutRateLimits, R as findLateRootSession, S as createPrivateTmuxSocketPath, St as getLegacyStateDirectory, T as launchNewTmuxSession, U as snapshotRootSessions, V as readSessionBinding, W as updateSessionBinding, X as RolloutParser, Y as readSessionCandidate, Z as inspectLoggedRateLimitTargets, _ as canRefreshTmuxWindow, _t as processDescendsFrom, a as runtimeFingerprint, at as refreshAccountUsage, b as reclaimHudState, bt as getConfigPath, ct as findExecutable, d as loadConfig, dt as resolveUsageAccess, ft as findCodexLogDatabase, g as DEFAULT_GENERAL_EXTERNAL_USAGE_QUERY, gt as isSameProcess, h as DEFAULT_CONFIG, ht as resolveSessionEndpoint, i as runtimeFiles, lt as shellCommand, m as rawConfigVersion, mt as isOfficialOpenAIEndpoint, n as summarizeWindowUsage, nt as resolveUsageData, o as buildHudState, ot as selectAccountUsage, p as applyConfigMigrations, pt as inspectCodexLogSchema, q as writeSessionBinding, rt as inspectAccountUsage, s as renderHud, st as HUD_VERSION, t as readWindowStatus, tt as readConfiguredExternalUsage, ut as shellQuote, v as identifyLegacyRendererVersion, vt as readProcessTable, w as launchInsideTmux, x as refreshTmuxWindows, xt as getHudStateDirectory, y as inspectTmuxWindows, yt as getCodexHome, z as findRootSessionById } from "./window-status-7REMbske.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import process$1, { stdin, stdout } from "node:process";
 import { spawn, spawnSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import os, { constants } from "node:os";
 import { styleText } from "node:util";
 import l__default from "node:readline";
@@ -36,9 +36,21 @@ function runBind(args, env = process$1.env) {
 	if (!sessionId) throw new Error("bind requires --session-id or CODEX_THREAD_ID.");
 	const session = findRootSessionById(cwd, sessionId, getCodexHome(env));
 	if (!session) throw new Error("The requested root session was not found in this project.");
-	const binding = readSessionBinding(bindingPath);
-	if (!binding.codexPid || binding.codexPid <= 0) throw new Error("The binding has no valid Codex process; refusing to replace it.");
-	writeSessionBinding(bindingPath, session.path, binding.codexPid);
+	const previous = readSessionBinding(bindingPath);
+	const recovery = (previous?.owner ? null : inspectTmuxWindows(env))?.windows.find((window) => window.bindingPath === bindingPath)?.recovery;
+	const binding = previous?.owner ? previous : recovery;
+	const table = binding?.owner && binding.codex ? readProcessTable([binding.owner.pid, binding.codex.pid]) : null;
+	if (!binding || !verifiedBindingProcess(binding, table).live || binding.cwd !== normalizedPath(cwd)) throw new Error("The binding has no verified live Codex process in this project.");
+	if (claimedByAnotherWindow(bindingPath, sessionId, binding.cwd, env)) throw new Error("The root session is already bound to another live HUD window.");
+	if (!updateSessionBinding(bindingPath, previous, {
+		...binding,
+		rolloutPath: session.path,
+		thread: {
+			id: sessionId,
+			source: "manual",
+			confirmedAt: Date.now()
+		}
+	})) throw new Error("The binding changed during repair. Run bind again.");
 	process$1.stdout.write(`HUD bound to session ${session.sessionId}.\n`);
 	return 0;
 }
@@ -1578,13 +1590,13 @@ async function preview(config) {
 	const now = /* @__PURE__ */ new Date();
 	const rollout = parser.parse();
 	const endpoint = rollout.session ? resolveSessionEndpoint(rollout.session.id) : null;
-	const usageTrust = evaluateUsageTrust(endpoint?.url ?? null, hasTrustedOpenAiAuth(rollout.session, process$1.env));
+	const usageTrust = resolveUsageAccess(endpoint?.url ?? null, rollout.session);
 	if (usageTrust.trusted) persistRolloutRateLimits(rollout.usage, rollout.usageObservedAt, usageTrust.effectiveEndpoint);
 	const loggedUsage = usageTrust.trusted && isOfficialOpenAIEndpoint(usageTrust.effectiveEndpoint) ? readLatestLoggedRateLimits(process$1.env, now.getTime(), usageTrust.effectiveEndpoint)?.usage ?? null : null;
 	const queriedUsage = config.display.showAuth ? await readConfiguredExternalUsage(config.display.externalUsageQueries, endpoint?.url ?? null, process$1.env, now.getTime()) : null;
 	return renderHud({
 		config,
-		state: buildHudState(process$1.cwd(), rollout, now, config, now, null, loggedUsage, queriedUsage, endpoint?.url ?? null, config.display.showUsage && usageTrust.trusted ? await refreshAccountUsage(usageTrust.effectiveEndpoint) : null),
+		state: buildHudState(process$1.cwd(), rollout, now, config, now, null, loggedUsage, queriedUsage, endpoint?.url ?? null, config.display.showUsage && usageTrust.accountEndpoint ? await refreshAccountUsage(usageTrust.accountEndpoint) : null),
 		options: {
 			width: Math.min(process$1.stdout.columns || 120, 140),
 			height: 30,
@@ -1772,6 +1784,117 @@ async function runConfigure(args) {
 }
 
 //#endregion
+//#region src/commands/doctor-windows.ts
+function legacyUsage(rolloutPath, problem, config) {
+	if (!config.display.showUsage) return summarizeWindowUsage(null, "display-disabled");
+	if (!rolloutPath) return summarizeWindowUsage(null, problem);
+	const parser = new RolloutParser({
+		captureConversationBodies: false,
+		maxInitialHistoryBytes: 8 * 1024 * 1024
+	});
+	parser.setFile(rolloutPath);
+	const rollout = parser.parse();
+	const trust = resolveUsageAccess((rollout.session ? resolveSessionEndpoint(rollout.session.id) : null)?.url ?? null, rollout.session);
+	const logged = trust.trusted && trust.effectiveEndpoint ? readLatestLoggedRateLimits(process$1.env, Date.now(), trust.effectiveEndpoint)?.usage ?? null : null;
+	const account = trust.accountEndpoint ? inspectAccountUsage(trust.accountEndpoint) : null;
+	const usage = resolveUsageData(selectAccountUsage(rollout.usage, logged, account, trust), {
+		...config.display,
+		externalUsageWritePath: ""
+	});
+	return summarizeWindowUsage(usage, usage ? null : account?.failed ? "account-refresh-failed" : trust.trusted || trust.accountEndpoint ? "no-fresh-usage-observation" : trust.reason);
+}
+function diagnoseWindows(install, config, cwd) {
+	const inspection = inspectTmuxWindows();
+	const currentSocket = process$1.env.TMUX?.match(/^(.*),\d+,\d+$/)?.[1] ?? null;
+	const currentPane = process$1.env.TMUX_PANE;
+	const windows = inspection.windows.map((window) => {
+		const binding = createLiveBindingResolver(window.bindingPath, window.cwd)({
+			recover: window.recovery,
+			table: inspection.table
+		});
+		const reported = readWindowStatus(window.bindingPath);
+		const frame = reported && isSameProcess(reported.renderer, window.renderer ?? void 0) ? reported : null;
+		const version = frame?.hudVersion ?? identifyLegacyRendererVersion(window);
+		const installTime = fs.statSync(path.join(install.runtimeDirectory, "render-cli.mjs"), { throwIfNoEntry: false })?.mtimeMs;
+		const managedRuntime = normalizedPath(window.args[3]) === normalizedPath(path.join(install.runtimeDirectory, "render-cli.mjs"));
+		const oldProcess = window.renderer && installTime && window.renderer.startedAt + 1e3 < installTime;
+		const runtimeStatus = !window.renderer ? "renderer-not-confirmed" : frame?.fingerprint && install.fingerprint ? frame.fingerprint === install.fingerprint ? "current" : "different-runtime" : version && version !== HUD_VERSION ? "version-mismatch" : managedRuntime && oldProcess ? "started-before-runtime" : "runtime-build-unverified";
+		const current = currentSocket === window.socket && (currentPane === window.pane.id || Boolean(binding.binding?.owner && inspection.table && [...inspection.table.values()].some((owner) => owner.pid === binding.binding.owner.pid && processDescendsFrom(inspection.table, process$1.pid, owner.pid))));
+		const sessionId = binding.binding?.thread?.id ?? null;
+		const frameCurrent = frame && Date.now() - frame.timestamp <= 3e4 && frame.sessionId === (binding.rolloutPath ? sessionId : null) && frame.binding === binding.reason;
+		return {
+			backend: "tmux",
+			socket: window.socket,
+			pane: window.pane.id,
+			rendererPid: window.renderer?.pid ?? null,
+			codexPid: binding.process?.pid ?? null,
+			bindingPath: window.bindingPath,
+			cwd: window.cwd,
+			current,
+			binding: binding.reason,
+			bindingSource: binding.binding?.thread?.source ?? null,
+			sessionId,
+			rolloutPath: binding.rolloutPath,
+			hudVersion: version,
+			rendererFingerprint: frame?.fingerprint ?? null,
+			runtimeStatus,
+			rendererObservedAt: frame ? new Date(frame.timestamp).toISOString() : null,
+			usageSource: frameCurrent ? "renderer-frame" : window.renderer ? "current-session-estimate" : "unverified",
+			usage: frameCurrent ? frame.usage : window.renderer ? legacyUsage(binding.rolloutPath, binding.reason, config) : summarizeWindowUsage(null, "renderer-not-confirmed")
+		};
+	});
+	const directory = path.join(getHudStateDirectory(), "bindings");
+	let names = [];
+	try {
+		names = fs.readdirSync(directory);
+	} catch {}
+	for (const name of names.filter((name) => BINDING_FILE_PATTERN.test(name))) {
+		const bindingPath = path.join(directory, name);
+		const reported = readWindowStatus(bindingPath);
+		const binding = readSessionBinding(bindingPath);
+		if (!reported || reported.backend === "tmux" || !binding?.cwd || !inspection.table || !isSameProcess(reported.renderer, inspection.table.get(reported.renderer.pid))) continue;
+		const live = createLiveBindingResolver(bindingPath, binding.cwd)({ table: inspection.table });
+		const current = Boolean(binding.owner && processDescendsFrom(inspection.table, process$1.pid, binding.owner.pid));
+		const sessionId = live.binding?.thread?.id ?? null;
+		const frameCurrent = Date.now() - reported.timestamp <= 3e4 && reported.sessionId === (live.rolloutPath ? sessionId : null) && reported.binding === live.reason;
+		windows.push({
+			backend: reported.backend,
+			socket: null,
+			pane: reported.backend === "cmux" ? "cmux" : "terminal",
+			rendererPid: reported.renderer.pid,
+			codexPid: live.process?.pid ?? null,
+			bindingPath,
+			cwd: binding.cwd,
+			current,
+			binding: live.reason,
+			bindingSource: live.binding?.thread?.source ?? null,
+			sessionId,
+			rolloutPath: live.rolloutPath,
+			hudVersion: reported.hudVersion,
+			rendererFingerprint: reported.fingerprint,
+			runtimeStatus: reported.fingerprint && install.fingerprint ? reported.fingerprint === install.fingerprint ? "current" : "different-runtime" : "runtime-build-unverified",
+			rendererObservedAt: new Date(reported.timestamp).toISOString(),
+			usageSource: frameCurrent ? "renderer-frame" : "current-session-estimate",
+			usage: frameCurrent ? reported.usage : legacyUsage(live.rolloutPath, live.reason, config)
+		});
+	}
+	const current = windows.filter((window) => window.current);
+	const matches = windows.filter((window) => normalizedPath(window.cwd) === normalizedPath(cwd));
+	const threadId = process$1.env.CODEX_THREAD_ID;
+	const exact = threadId ? matches.filter((window) => window.sessionId === threadId && window.codexPid && (window.binding === "bound" || window.binding === "rollout-missing")) : [];
+	const selected = threadId ? exact.length === 1 ? exact[0] : null : current.length === 1 ? current[0] : !currentSocket && matches.length === 1 ? matches[0] : null;
+	if (threadId) windows.forEach((window) => {
+		window.current = window === selected;
+	});
+	return {
+		windows,
+		selected: selected ?? null,
+		suppressProjectPreview: Boolean(threadId || currentSocket || matches.length),
+		inactiveSockets: inspection.deadSockets.filter((socket) => path.dirname(socket) === path.join(getHudStateDirectory(), "tmux")).length
+	};
+}
+
+//#endregion
 //#region src/config/migrate.ts
 function migrateConfig(options = {}) {
 	const env = options.env ?? process$1.env;
@@ -1806,48 +1929,31 @@ function statePath() {
 function readInstallState() {
 	try {
 		const state = JSON.parse(fs.readFileSync(statePath(), "utf8"));
-		return (state.version === 1 || state.version === 2) && Array.isArray(state.managedFiles) && (state.runtimeDirectory === void 0 || typeof state.runtimeDirectory === "string") ? state : null;
+		return (state.version === 1 || state.version === 2 || state.version === 3) && Array.isArray(state.managedFiles) && (state.runtimeDirectory === void 0 || typeof state.runtimeDirectory === "string") ? state : null;
 	} catch {
 		return null;
 	}
 }
-function fileChecksum(filePath) {
-	return createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
-}
-function runtimeChecksums(directory) {
-	const paths = executablePaths(directory);
-	return {
-		cli: fileChecksum(paths.cli),
-		render: fileChecksum(paths.render)
-	};
-}
 function inspectManagedInstall() {
 	const state = readInstallState();
 	const runtimeDirectory = state ? installedRuntimeDirectory(state) : managedRuntimeDirectory();
-	let runtimeComplete = false;
+	let inventory = null;
 	try {
-		validateRuntime(runtimeDirectory);
-		runtimeComplete = true;
-	} catch {
-		runtimeComplete = false;
-	}
-	const checksumsPresent = Boolean(state?.runtimeChecksums);
-	let checksumsValid = null;
-	if (runtimeComplete && state?.runtimeChecksums) try {
-		const actual = runtimeChecksums(runtimeDirectory);
-		checksumsValid = actual.cli === state.runtimeChecksums.cli && actual.render === state.runtimeChecksums.render;
-	} catch {
-		checksumsValid = false;
-	}
+		inventory = runtimeFiles(runtimeDirectory);
+	} catch {}
+	const checksumsPresent = Boolean(state?.version === 3 && state.runtimeChecksums);
+	const fingerprint = inventory ? runtimeFingerprint(inventory) : null;
+	const checksumsValid = state?.version === 3 && state.runtimeChecksums ? fingerprint === runtimeFingerprint(state.runtimeChecksums) : null;
 	return {
 		present: Boolean(state),
 		stateVersion: state?.version ?? null,
 		hudVersion: state?.hudVersion ?? null,
 		hudVersionMatches: state?.hudVersion ? state.hudVersion === HUD_VERSION : null,
 		runtimeDirectory,
-		runtimeComplete,
+		runtimeComplete: Boolean(inventory),
 		checksumsPresent,
-		checksumsValid
+		checksumsValid,
+		fingerprint
 	};
 }
 function isManagedLauncher(filePath) {
@@ -1891,10 +1997,6 @@ function executablePaths(directory) {
 		render: path.join(directory, "render-cli.mjs")
 	};
 }
-function validateRuntime(directory) {
-	const paths = executablePaths(directory);
-	if (!fs.existsSync(paths.cli) || !fs.existsSync(paths.render)) throw new Error(`Codex HUD runtime is incomplete: ${directory}`);
-}
 function sameDirectory(left, right) {
 	try {
 		return fs.realpathSync.native(left) === fs.realpathSync.native(right);
@@ -1903,7 +2005,7 @@ function sameDirectory(left, right) {
 	}
 }
 function deployRuntime(source, target, dryRun) {
-	validateRuntime(source);
+	runtimeFiles(source);
 	if (sameDirectory(source, target)) return;
 	if (dryRun) {
 		output(`Would install runtime ${source} -> ${target}`);
@@ -1926,7 +2028,7 @@ function deployRuntime(source, target, dryRun) {
 			recursive: true,
 			preserveTimestamps: true
 		});
-		validateRuntime(staging);
+		runtimeFiles(staging);
 		if (fs.existsSync(target)) {
 			fs.renameSync(target, backup);
 			movedPrevious = true;
@@ -2015,18 +2117,28 @@ function runInstall(args) {
 		for (const obsolete of previousState?.managedFiles ?? []) if (!managedFiles.includes(obsolete) && isManagedLauncher(obsolete)) fs.rmSync(obsolete, { force: true });
 		for (const obsolete of legacyManagedFiles) if (isManagedLauncher(obsolete)) fs.rmSync(obsolete, { force: true });
 		const state = {
-			version: 2,
+			version: 3,
 			realCodex,
 			managedFiles,
 			runtimeDirectory,
 			hudVersion: HUD_VERSION,
-			runtimeChecksums: runtimeChecksums(runtimeDirectory)
+			runtimeChecksums: runtimeFiles(runtimeDirectory)
 		};
 		fs.writeFileSync(statePath(), `${JSON.stringify(state, null, 2)}\n`, {
 			encoding: "utf8",
 			mode: 384
 		});
 		output(`Installed Codex HUD commands in ${directory}`);
+	}
+	const live = inspectTmuxWindows();
+	if (dryRun) {
+		const verified = live.windows.filter((window) => canRefreshTmuxWindow(window, live.table)).length;
+		output(`Would refresh ${verified} verified tmux HUD pane(s); ${live.windows.length - verified} could not be verified.`);
+	} else {
+		const refresh = refreshTmuxWindows(live, runtimeDirectory);
+		const cleanup = reclaimHudState(live);
+		if (live.windows.length) output(`Refreshed ${refresh.refreshed} tmux HUD pane(s); ${refresh.skipped} could not be verified or refreshed.`);
+		if (cleanup.bindings || cleanup.sockets) output(`Removed ${cleanup.bindings} expired binding(s) and ${cleanup.sockets} inactive HUD socket(s).`);
 	}
 	return 0;
 }
@@ -2223,7 +2335,7 @@ function writeOwnership(handle) {
 		fs.rmSync(temporaryPath, { force: true });
 	}
 }
-function ensureSuccess$1(result, action) {
+function ensureSuccess(result, action) {
 	if (result.status !== 0) throw new Error(`${action} failed: ${result.stderr || `exit ${String(result.status)}`}`);
 }
 function creationPayload(result) {
@@ -2295,7 +2407,7 @@ function launchCmuxHud(options, runner) {
 		"--surface",
 		sourceSurfaceId
 	]);
-	ensureSuccess$1(identified, "cmux identify");
+	ensureSuccess(identified, "cmux identify");
 	let identity;
 	try {
 		identity = JSON.parse(identified.stdout);
@@ -2307,7 +2419,7 @@ function launchCmuxHud(options, runner) {
 	const ownershipPath = cmuxHudOwnershipPath(workspaceId, sourceSurfaceId, options.env);
 	replacePreviousOwnership(ownershipPath, workspaceId, sourceSurfaceId, runner);
 	const split = newSplit(runner, workspaceId, sourceSurfaceId);
-	ensureSuccess$1(split, "cmux new-split");
+	ensureSuccess(split, "cmux new-split");
 	const payload = creationPayload(split);
 	const handle = {
 		workspaceId: typeof payload.workspace_id === "string" && payload.workspace_id ? payload.workspace_id : workspaceId,
@@ -2317,7 +2429,7 @@ function launchCmuxHud(options, runner) {
 		ownershipPath
 	};
 	try {
-		ensureSuccess$1(runner.run([
+		ensureSuccess(runner.run([
 			"resize-pane",
 			"--workspace",
 			handle.workspaceId,
@@ -2327,7 +2439,7 @@ function launchCmuxHud(options, runner) {
 			"--amount",
 			"10000"
 		]), "cmux resize-pane");
-		ensureSuccess$1(runner.run([
+		ensureSuccess(runner.run([
 			"send",
 			"--workspace",
 			handle.workspaceId,
@@ -2417,289 +2529,6 @@ function readLatestHudLaunchFailure(env = process$1.env) {
 		} catch {}
 	} catch {}
 	return null;
-}
-
-//#endregion
-//#region src/runtime/tmux.ts
-function createTmuxRunner(env = process$1.env, socketPath = null) {
-	return { run(args, stdio = "pipe") {
-		return spawnSync("tmux", socketPath ? [
-			"-S",
-			socketPath,
-			...args
-		] : args, {
-			encoding: "utf8",
-			env,
-			stdio: stdio === "inherit" ? "inherit" : [
-				"ignore",
-				"pipe",
-				"pipe"
-			]
-		});
-	} };
-}
-function createPrivateTmuxSocketPath(env = process$1.env) {
-	const directory = path.join(getHudStateDirectory(env), "tmux");
-	fs.mkdirSync(directory, {
-		recursive: true,
-		mode: 448
-	});
-	return path.join(directory, `${randomUUID().slice(0, 12)}.sock`);
-}
-function tmuxSessionName(cwd, launchIdentity = "") {
-	const base = path.basename(cwd).replace(/[^\w-]+/g, "-").replace(/^-|-$/g, "") || "project";
-	const digest = createHash("sha1").update(path.resolve(cwd)).digest("hex").slice(0, 8);
-	const launch = launchIdentity ? `-${createHash("sha1").update(launchIdentity).digest("hex").slice(0, 6)}` : "";
-	return `codex-hud-${base.slice(0, 30)}-${digest}${launch}`;
-}
-function ensureSuccess(result, action) {
-	if (result.status !== 0) throw new Error(`${action} failed: ${result.stderr || `exit ${String(result.status)}`}`);
-}
-function renderCommand(options) {
-	const args = [
-		"--max-old-space-size=64",
-		"--max-semi-space-size=2",
-		options.renderCliPath,
-		"--cwd",
-		options.cwd,
-		"--launched-after",
-		options.launchedAfter.toISOString(),
-		"--session-binding",
-		options.bindingPath,
-		"--max-height",
-		String(options.height)
-	];
-	if (options.sessionPath) args.push("--session", options.sessionPath);
-	if (options.allowModifiedSession) args.push("--allow-modified-session");
-	return shellCommand(process$1.execPath, args);
-}
-function launchInsideTmux(options, runner = createTmuxRunner(options.env)) {
-	const targetPane = options.env?.TMUX_PANE ?? process$1.env.TMUX_PANE;
-	const splitArgs = [
-		"split-window",
-		"-v",
-		"-l",
-		String(Math.min(5, options.height)),
-		"-d",
-		"-P",
-		"-F",
-		"#{pane_id}"
-	];
-	if (targetPane) splitArgs.push("-t", targetPane);
-	splitArgs.push(renderCommand(options));
-	const split = runner.run(splitArgs);
-	ensureSuccess(split, "tmux split-window");
-	return {
-		sessionName: null,
-		hudPaneId: split.stdout.trim() || null,
-		socketPath: null,
-		exitCode: 0
-	};
-}
-function launchNewTmuxSession(options, runner = createTmuxRunner(options.env, options.socketPath ?? null)) {
-	const sessionName = tmuxSessionName(options.cwd, `${options.launchedAfter.toISOString()}:${process$1.pid}`);
-	const internalCommand = shellCommand(process$1.execPath, [
-		options.cliPath,
-		"__run-codex",
-		"--tmux-session",
-		sessionName,
-		"--cwd",
-		options.cwd,
-		"--session-binding",
-		options.bindingPath,
-		...!options.detached ? ["--wait-for-client"] : [],
-		"--",
-		...options.codexArgs
-	]);
-	if (!options.socketPath) {
-		if (runner.run([
-			"has-session",
-			"-t",
-			sessionName
-		]).status === 0) runner.run([
-			"kill-session",
-			"-t",
-			sessionName
-		]);
-	}
-	const created = runner.run([
-		...options.socketPath ? ["-f", os.devNull] : [],
-		"new-session",
-		"-d",
-		"-P",
-		"-F",
-		"#{pane_id}",
-		"-s",
-		sessionName,
-		"-c",
-		options.cwd,
-		internalCommand
-	]);
-	ensureSuccess(created, "tmux new-session");
-	const codexPane = created.stdout.trim();
-	if (!options.detached) try {
-		ensureSuccess(runner.run([
-			"set-option",
-			"-p",
-			"-t",
-			codexPane,
-			"remain-on-exit",
-			"on"
-		]), "tmux retain Codex pane");
-		ensureSuccess(runner.run([
-			"set-hook",
-			"-p",
-			"-t",
-			codexPane,
-			"pane-died",
-			`detach-client -s ${sessionName}`
-		]), "tmux register Codex exit hook");
-	} catch (error) {
-		runner.run([
-			"kill-session",
-			"-t",
-			sessionName
-		]);
-		throw error;
-	}
-	runner.run([
-		"set-option",
-		"-t",
-		sessionName,
-		"pane-border-status",
-		"off"
-	]);
-	runner.run([
-		"set-option",
-		"-t",
-		sessionName,
-		"status",
-		"off"
-	]);
-	runner.run([
-		"set-option",
-		"-t",
-		sessionName,
-		"mouse",
-		"on"
-	]);
-	runner.run([
-		"set-option",
-		"-t",
-		sessionName,
-		"prefix",
-		"None"
-	]);
-	runner.run([
-		"set-option",
-		"-t",
-		sessionName,
-		"prefix2",
-		"None"
-	]);
-	runner.run([
-		"set-option",
-		"-s",
-		"focus-events",
-		"on"
-	]);
-	runner.run([
-		"set-option",
-		"-s",
-		"extended-keys",
-		"on"
-	]);
-	runner.run([
-		"set-option",
-		"-s",
-		"set-clipboard",
-		"external"
-	]);
-	runner.run([
-		"set-window-option",
-		"-t",
-		`${sessionName}:0`,
-		"allow-passthrough",
-		"on"
-	]);
-	const split = runner.run([
-		"split-window",
-		"-t",
-		`${sessionName}:0`,
-		"-v",
-		"-l",
-		String(Math.min(5, options.height)),
-		"-d",
-		"-c",
-		options.cwd,
-		"-P",
-		"-F",
-		"#{pane_id}",
-		renderCommand(options)
-	]);
-	if (split.status !== 0) {
-		runner.run([
-			"kill-session",
-			"-t",
-			sessionName
-		]);
-		ensureSuccess(split, "tmux split-window");
-	}
-	const hudPaneId = split.stdout.trim() || null;
-	if (hudPaneId) runner.run([
-		"bind-key",
-		"-T",
-		"root",
-		"F12",
-		"if-shell",
-		"-F",
-		`#{==:#{pane_id},${hudPaneId}}`,
-		`select-pane -t ${sessionName}:0.0`,
-		`select-pane -t ${hudPaneId}`
-	]);
-	runner.run([
-		"select-pane",
-		"-t",
-		`${sessionName}:0.0`
-	]);
-	if (!options.detached) {
-		const attached = runner.run([
-			"attach-session",
-			"-t",
-			sessionName
-		], "inherit");
-		const pane = runner.run([
-			"display-message",
-			"-p",
-			"-t",
-			codexPane,
-			"#{pane_dead}:#{pane_dead_status}"
-		]);
-		const dead = pane.status === 0 && pane.stdout.trim().match(/^1:(\d*)$/);
-		const codexExitCode = dead ? Number.parseInt(dead[1] || "1", 10) : void 0;
-		if (dead || attached.status !== 0) {
-			if (runner.run([
-				"kill-session",
-				"-t",
-				sessionName
-			]).status === 0 && options.socketPath) try {
-				fs.rmSync(options.socketPath, { force: true });
-			} catch {}
-		}
-		return {
-			sessionName,
-			hudPaneId,
-			socketPath: options.socketPath ?? null,
-			exitCode: codexExitCode ?? attached.status ?? 1,
-			codexExitCode
-		};
-	}
-	return {
-		sessionName,
-		hudPaneId,
-		socketPath: options.socketPath ?? null,
-		exitCode: 0
-	};
 }
 
 //#endregion
@@ -2960,72 +2789,93 @@ async function runCodexChild(args, sessionName, waitForClient = false, cwd = pro
 	if (!codex) return 127;
 	if (waitForClient && sessionName && env.TMUX) waitForTmuxClient(sessionName);
 	const codexHome = getCodexHome(env);
-	const requestedSessionId = explicitResumeSessionId(args);
-	const requestedSession = bindingPath && requestedSessionId ? findRootSessionById(cwd, requestedSessionId, codexHome) : null;
-	const release = bindingPath && !requestedSessionId ? await acquireSessionDiscoveryLock(cwd, env) : null;
+	const requestedSessionId = bindingPath ? explicitResumeSessionId(args) : null;
+	const release = bindingPath && !isResumeInvocation(args) ? await acquireSessionDiscoveryLock(cwd, env) : null;
 	const snapshot = release ? snapshotRootSessions(cwd, codexHome) : null;
-	const allowModifiedSession = isResumeInvocation(args);
-	const childStartedAt = Date.now();
+	const startedAt = Date.now();
 	const child = spawn(codex, args, {
 		cwd,
 		stdio: "inherit",
 		env
 	});
-	if (bindingPath && child.pid) writeSessionBinding(bindingPath, requestedSession?.path ?? null, child.pid);
-	const discoveryController = new AbortController();
-	let childExited = false;
+	const controller = new AbortController();
 	const exitCodePromise = new Promise((resolve) => {
 		const finish = (code) => {
-			childExited = true;
-			discoveryController.abort();
+			controller.abort();
 			resolve(code);
 		};
 		child.once("error", () => finish(1));
 		child.once("exit", (code, signal) => finish(code ?? (signal ? 128 + constants.signals[signal] : 1)));
 	});
-	if (bindingPath && requestedSessionId && !requestedSession) {
-		const rolloutPath = await waitForRootSessionById(cwd, requestedSessionId, codexHome, discoveryController.signal);
-		if (rolloutPath) writeSessionBinding(bindingPath, rolloutPath, child.pid);
+	if (bindingPath && child.pid) {
+		const table = readProcessTable([process$1.pid, child.pid]);
+		const owner = table?.get(process$1.pid);
+		const processIdentity = table?.get(child.pid);
+		if (owner && processIdentity && processIdentity.parentPid === owner.pid) {
+			const requested = requestedSessionId ? findRootSessionById(cwd, requestedSessionId, codexHome) : null;
+			try {
+				writeSessionBinding(bindingPath, {
+					cwd: normalizedPath(cwd),
+					owner: {
+						pid: owner.pid,
+						birth: owner.birth
+					},
+					codex: {
+						pid: processIdentity.pid,
+						birth: processIdentity.birth
+					},
+					codexPid: processIdentity.pid,
+					rolloutPath: requested?.path ?? null,
+					thread: requestedSessionId ? {
+						id: requestedSessionId,
+						source: "resume",
+						confirmedAt: startedAt
+					} : void 0
+				});
+			} catch {}
+		}
 	}
-	if (bindingPath && snapshot && release) {
-		const canClaim = allowModifiedSession ? void 0 : sessionClaimGuard(cwd, bindingPath, env);
-		let rolloutPath = null;
-		let discoveryEndedAt = childStartedAt;
+	if (bindingPath && release && snapshot) {
+		const canClaim = sessionClaimGuard(cwd, bindingPath, env);
+		const accept = (rolloutPath) => {
+			const binding = readSessionBinding(bindingPath);
+			const root = readSessionCandidate(rolloutPath);
+			if (!binding?.owner || binding.thread || !root || !canClaim(rolloutPath)) return false;
+			return updateSessionBinding(bindingPath, binding, {
+				...binding,
+				rolloutPath,
+				thread: {
+					id: root.sessionId,
+					source: "launch",
+					confirmedAt: Date.now()
+				}
+			});
+		};
+		const startWindow = {
+			after: startedAt,
+			before: startedAt + 1e4
+		};
 		try {
-			rolloutPath = await waitForNewRootSession(cwd, snapshot, codexHome, 1e4, discoveryController.signal, allowModifiedSession, allowModifiedSession ? void 0 : {
-				after: childStartedAt,
-				before: Number.POSITIVE_INFINITY
-			}, canClaim);
-			if (!rolloutPath && childExited) rolloutPath = await waitForNewRootSession(cwd, snapshot, codexHome, 250, void 0, allowModifiedSession, allowModifiedSession ? void 0 : {
-				after: childStartedAt,
-				before: Number.POSITIVE_INFINITY
-			}, canClaim);
-			const bound = readSessionBinding(bindingPath).rolloutPath;
-			if (bound) rolloutPath = bound;
-			else if (rolloutPath) writeSessionBinding(bindingPath, rolloutPath, child.pid);
+			const early = await waitForNewRootSession(cwd, snapshot, codexHome, 1e4, controller.signal, false, startWindow, canClaim);
+			if (early && !controller.signal.aborted) accept(early);
 		} finally {
-			discoveryEndedAt = Date.now();
 			release();
 		}
-		while (!rolloutPath) {
-			if (childExited || allowModifiedSession) break;
-			rolloutPath = await waitForNewRootSession(cwd, snapshot, codexHome, 1e3, discoveryController.signal, false, {
-				after: childStartedAt,
-				before: discoveryEndedAt
-			}, canClaim);
-			if (readSessionBinding(bindingPath).rolloutPath) break;
-			if (!rolloutPath && !childExited && Date.now() >= discoveryEndedAt + 2e4) {
+		while (!controller.signal.aborted && !readSessionBinding(bindingPath)?.thread && canClaim()) {
+			const early = await waitForNewRootSession(cwd, snapshot, codexHome, 1e3, controller.signal, false, startWindow, canClaim);
+			if (controller.signal.aborted) break;
+			if (early && accept(early)) break;
+			if (Date.now() >= startWindow.before + 2e4) {
 				const late = findLateRootSession(cwd, snapshot, codexHome, {
-					after: childStartedAt,
-					before: discoveryEndedAt + LATE_DISCOVERY_GRACE_MS
+					...startWindow,
+					before: startWindow.before + LATE_DISCOVERY_GRACE_MS
 				});
-				if (late && canClaim?.(late.path)) rolloutPath = late.path;
+				if (late && accept(late.path)) break;
 			}
-			if (rolloutPath) writeSessionBinding(bindingPath, rolloutPath, child.pid);
 		}
 	}
 	const exitCode = await exitCodePromise;
-	if (bindingPath) fs.rmSync(bindingPath, { force: true });
+	if (bindingPath) removeFile(bindingPath);
 	if (sessionName && env.TMUX && !waitForClient) {
 		if (exitCode > 0 && exitCode < 128) recordHudLaunchFailure({
 			cwd,
@@ -3236,26 +3086,30 @@ async function main(args = process$1.argv.slice(2)) {
 	if (command === "doctor") {
 		const cwdIndex = args.indexOf("--cwd");
 		const cwd = cwdIndex >= 0 && args[cwdIndex + 1] ? args[cwdIndex + 1] : process$1.cwd();
-		const session = findActiveSession({ cwd });
 		const config = loadConfig();
+		const managedInstall = inspectManagedInstall();
+		const live = diagnoseWindows(managedInstall, config.config, cwd);
+		const session = live.selected?.rolloutPath ? {
+			path: live.selected.rolloutPath,
+			sessionId: live.selected.sessionId
+		} : live.suppressProjectPreview ? null : findActiveSession({ cwd });
 		const parser = new RolloutParser({ captureConversationBodies: false });
 		parser.setFile(session?.path ?? null);
 		const parsed = parser.parse();
 		const endpoint = parsed.session ? resolveSessionEndpoint(parsed.session.id) : null;
-		const usageTrust = evaluateUsageTrust(endpoint?.url ?? null, hasTrustedOpenAiAuth(parsed.session, process$1.env));
-		if (usageTrust.trusted) persistRolloutRateLimits(parsed.usage, parsed.usageObservedAt, usageTrust.effectiveEndpoint);
+		const usageTrust = resolveUsageAccess(endpoint?.url ?? null, parsed.session);
+		if (usageTrust.trusted && !live.selected) persistRolloutRateLimits(parsed.usage, parsed.usageObservedAt, usageTrust.effectiveEndpoint);
 		const loggedSnapshot = usageTrust.trusted && usageTrust.effectiveEndpoint ? readLatestLoggedRateLimits(process$1.env, Date.now(), usageTrust.effectiveEndpoint) : null;
-		const accountUsage = config.config.display.showUsage && usageTrust.trusted ? await refreshAccountUsage(usageTrust.effectiveEndpoint) : null;
-		const nativeUsage = usageTrust.trusted ? selectAccountUsage(parsed.usage, loggedSnapshot?.usage ?? null, accountUsage) : null;
+		const accountUsage = config.config.display.showUsage && usageTrust.accountEndpoint ? live.selected ? inspectAccountUsage(usageTrust.accountEndpoint) : await refreshAccountUsage(usageTrust.accountEndpoint) : null;
+		const nativeUsage = selectAccountUsage(parsed.usage, loggedSnapshot?.usage ?? null, accountUsage, usageTrust);
 		const resolvedUsage = resolveUsageData(nativeUsage, {
 			...config.config.display,
 			externalUsageWritePath: ""
 		}, /* @__PURE__ */ new Date());
 		const nativeUsageSources = [parsed.usage ? "rollout" : null, loggedSnapshot?.source ?? null].filter((source) => Boolean(source));
 		const usageSource = nativeUsage ? nativeUsage.source ?? [...new Set(nativeUsageSources)].join("+") : resolvedUsage ? "external-snapshot" : null;
-		const usageHiddenReason = !config.config.display.showUsage ? "display-disabled" : parsed.usage && !usageTrust.trusted ? usageTrust.reason : !resolvedUsage ? "no-fresh-usage-observation" : null;
+		const usageHiddenReason = !config.config.display.showUsage ? "display-disabled" : !resolvedUsage && parsed.usage && !usageTrust.trusted ? usageTrust.reason : !resolvedUsage ? "no-fresh-usage-observation" : null;
 		const pluginManifest = installedPluginManifest();
-		const managedInstall = inspectManagedInstall();
 		const codex = findExecutable("codex");
 		const cmux = findExecutable("cmux");
 		const tmux = findExecutable("tmux");
@@ -3279,8 +3133,8 @@ async function main(args = process$1.argv.slice(2)) {
 			configValid: config.error === null,
 			configError: config.error?.message ?? null,
 			activeSession: session?.path ?? null,
-			sessionId: session?.sessionId ?? null,
-			sessionParsed: parsed.session?.id === session?.sessionId,
+			sessionId: session?.sessionId ?? live.selected?.sessionId ?? null,
+			sessionParsed: Boolean(session && parsed.session?.id === session.sessionId),
 			model: parsed.session?.model ?? null,
 			codexLogDatabase: findCodexLogDatabase(),
 			codexLogSchema: inspectCodexLogSchema(),
@@ -3290,15 +3144,15 @@ async function main(args = process$1.argv.slice(2)) {
 			usage: {
 				visible: Boolean(config.config.display.showUsage && resolvedUsage),
 				source: usageSource,
-				trust: usageTrust.reason,
-				trusted: usageTrust.trusted,
+				trust: !usageTrust.trusted && nativeUsage?.source === "account" ? "chatgpt-account" : usageTrust.reason,
+				trusted: usageTrust.trusted || nativeUsage?.source === "account",
 				effectiveEndpoint: usageTrust.effectiveEndpoint,
 				rolloutObservedAt: parsed.usageObservedAt?.toISOString() ?? null,
 				loggedObservedAt: loggedSnapshot?.observedAt.toISOString() ?? null,
 				observedAt: nativeUsage?.observedAt?.toISOString() ?? null,
 				accountRefreshEnabled: accountUsage?.enabled ?? false,
 				accountAttemptedAt: accountUsage?.attemptedAt?.toISOString() ?? null,
-				accountRefreshFailed: accountUsage?.failed ?? false,
+				accountRefreshFailed: live.selected?.usage.refreshFailed ?? accountUsage?.failed ?? false,
 				hiddenReason: usageHiddenReason,
 				windows: [
 					resolvedUsage?.primary,
@@ -3309,7 +3163,9 @@ async function main(args = process$1.argv.slice(2)) {
 					percent: window.percent,
 					windowMinutes: window.windowMinutes ?? null,
 					resetAt: window.resetAt?.toISOString() ?? null
-				}] : [])
+				}] : []),
+				...live.selected?.usage,
+				measurement: live.selected?.usageSource ?? "project-preview"
 			},
 			contextCalculation: parsed.context ? {
 				source: "rollout-estimate",
@@ -3325,6 +3181,9 @@ async function main(args = process$1.argv.slice(2)) {
 			pluginInstalled: Boolean(pluginManifest),
 			managedInstall: managedInstall.present,
 			managedInstallDetails: managedInstall,
+			windows: live.windows,
+			inactiveHudSockets: live.inactiveSockets,
+			selectedWindow: live.selected?.bindingPath ?? null,
 			terminal: {
 				tty: Boolean(process$1.stdout.isTTY),
 				color: !process$1.env.NO_COLOR,
@@ -3351,6 +3210,11 @@ async function main(args = process$1.argv.slice(2)) {
 			console.log(`Session endpoint: ${report.sessionEndpoint ?? "unknown"}${report.sessionEndpointSource ? ` (${report.sessionEndpointSource})` : ""}`);
 			console.log(`Usage: ${report.usage.visible ? report.usage.source ?? "available" : `hidden (${report.usage.hiddenReason})`} · trust ${report.usage.trust}`);
 			console.log(`Managed runtime: ${report.managedInstallDetails.runtimeComplete ? "complete" : "incomplete"} · version ${report.managedInstallDetails.hudVersionMatches === null ? "unavailable" : report.managedInstallDetails.hudVersionMatches ? "ok" : "mismatch"} · checksums ${report.managedInstallDetails.checksumsValid === null ? "unavailable" : report.managedInstallDetails.checksumsValid ? "ok" : "mismatch"}`);
+			console.log(`Managed HUD windows: ${report.windows.length} · inactive sockets: ${report.inactiveHudSockets}`);
+			for (const window of report.windows) {
+				const usage = window.usage.visible ? window.usage.windows.map((quota) => `${quota.label} ${quota.percent ?? "unknown"}%`).join(", ") : `hidden (${window.usage.hiddenReason})`;
+				console.log(`  ${window.backend} ${window.pane} · ${window.current ? "current · " : ""}${window.cwd} · ${window.binding} · v${window.hudVersion ?? "?"} (${window.runtimeStatus}) · ${usage}`);
+			}
 			if (report.shimRecursion) console.log("Warning: Codex executable resolves to the Codex HUD CLI itself.");
 			if (report.codexControlSocket === "dangling") console.log("Warning: The local Codex app-server control socket points to a missing file.");
 			if (report.latestLaunchFailure) {
