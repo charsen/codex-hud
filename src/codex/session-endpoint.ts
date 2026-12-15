@@ -339,12 +339,49 @@ export type OwnedProcessSession = { status: 'ambiguous' } | {
   observedAt: number
 }
 
+// Some shared-server clients omit thread_id. Codex touches the selected
+// thread's capability marker between connecting and scheduling its first
+// frame. Require both events from the same PID and a unique marker inside
+// that interval. A recent rollout or a matching directory alone proves nothing.
+function resumedThread(home: string, logs: string, member: LiveProcess) {
+  const rows = query(logs, [
+    'SELECT ts * 1000 + ts_nanos / 1000000,',
+    'CASE WHEN feedback_log_body LIKE \'connected app-server platform%\' THEN \'connect\'',
+    'WHEN feedback_log_body LIKE \'tui startup initial frame scheduled%\' THEN \'frame\' END',
+    `FROM logs WHERE thread_id IS NULL AND ${processRange(member.pid)}`,
+    `AND ts > ${Math.floor(member.startedAt / 1000)} AND target = 'codex_tui::app::startup'`,
+    'ORDER BY ts, ts_nanos LIMIT 3;',
+  ].join(' ')).filter(Boolean)
+  if (rows.length !== 2 || !rows[0]?.endsWith('|connect') || !rows[1]?.endsWith('|frame'))
+    return null
+  const start = Number(rows[0].split('|')[0])
+  const end = Number(rows[1].split('|')[0])
+  if (!(end >= start && end - start <= 1000))
+    return null
+  const directory = path.join(home, 'tui-thread-reference-capabilities')
+  try {
+    const ids = fs.readdirSync(directory).filter((id) => {
+      if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id))
+        return false
+      const stat = fs.lstatSync(path.join(directory, id))
+      return stat.isFile() && stat.mtimeMs >= start && stat.mtimeMs < end + 1
+    })
+    if (ids.length === 1)
+      return { id: ids[0]!, observedAt: end, source: 'tui' }
+  }
+  catch {
+    // Older clients may not publish capability markers.
+  }
+  return null
+}
+
 /** Find thread evidence emitted by this launch's Codex processes. */
 export function resolveOwnedProcessSession(
   codex: LiveProcess,
   cwd: string,
   env: NodeJS.ProcessEnv = process.env,
   table = readProcessTable() as ReadonlyMap<number, LiveProcess> | null,
+  resumePicker = false,
 ): OwnedProcessSession | null {
   const home = getCodexHome(env)
   const logs = findCodexLogDatabase(home)
@@ -385,6 +422,15 @@ export function resolveOwnedProcessSession(
       ? [{ id, observedAt, source }]
       : []
   })
+  if (resumePicker && evidence.length === 0) {
+    for (const member of family.values()) {
+      const selected = resumedThread(home, logs, member)
+      if (selected)
+        evidence.push(selected)
+    }
+    if (evidence.length > 1)
+      return { status: 'ambiguous' }
+  }
   if (evidence.length === 0)
     return null
 

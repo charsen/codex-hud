@@ -1136,8 +1136,36 @@ function processFamily(pid) {
 function shellSql(value) {
 	return value.replaceAll("'", "''");
 }
+function resumedThread(home, logs, member) {
+	const rows = query(logs, [
+		"SELECT ts * 1000 + ts_nanos / 1000000,",
+		"CASE WHEN feedback_log_body LIKE 'connected app-server platform%' THEN 'connect'",
+		"WHEN feedback_log_body LIKE 'tui startup initial frame scheduled%' THEN 'frame' END",
+		`FROM logs WHERE thread_id IS NULL AND ${processRange(member.pid)}`,
+		`AND ts > ${Math.floor(member.startedAt / 1e3)} AND target = 'codex_tui::app::startup'`,
+		"ORDER BY ts, ts_nanos LIMIT 3;"
+	].join(" ")).filter(Boolean);
+	if (rows.length !== 2 || !rows[0]?.endsWith("|connect") || !rows[1]?.endsWith("|frame")) return null;
+	const start = Number(rows[0].split("|")[0]);
+	const end = Number(rows[1].split("|")[0]);
+	if (!(end >= start && end - start <= 1e3)) return null;
+	const directory = path.join(home, "tui-thread-reference-capabilities");
+	try {
+		const ids = fs.readdirSync(directory).filter((id) => {
+			if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) return false;
+			const stat = fs.lstatSync(path.join(directory, id));
+			return stat.isFile() && stat.mtimeMs >= start && stat.mtimeMs < end + 1;
+		});
+		if (ids.length === 1) return {
+			id: ids[0],
+			observedAt: end,
+			source: "tui"
+		};
+	} catch {}
+	return null;
+}
 /** Find thread evidence emitted by this launch's Codex processes. */
-function resolveOwnedProcessSession(codex, cwd, env = process.env, table = readProcessTable()) {
+function resolveOwnedProcessSession(codex, cwd, env = process.env, table = readProcessTable(), resumePicker = false) {
 	const home = getCodexHome(env);
 	const logs = findCodexLogDatabase(home);
 	const state = findCodexStateDatabase(home);
@@ -1164,6 +1192,13 @@ function resolveOwnedProcessSession(codex, cwd, env = process.env, table = readP
 			source
 		}] : [];
 	});
+	if (resumePicker && evidence.length === 0) {
+		for (const member of family.values()) {
+			const selected = resumedThread(home, logs, member);
+			if (selected) evidence.push(selected);
+		}
+		if (evidence.length > 1) return { status: "ambiguous" };
+	}
 	if (evidence.length === 0) return null;
 	const ids = [...new Set(evidence.map((item) => item.id))];
 	const roots = /* @__PURE__ */ new Map();
@@ -3608,6 +3643,7 @@ function readSessionBinding(bindingPath) {
 			binding.owner = owner;
 			binding.codex = codex;
 			binding.cwd = value.cwd;
+			if (typeof value.resume === "boolean") binding.resume = value.resume;
 			const thread = object(value.thread);
 			if (thread && typeof thread.id === "string" && SESSION_ID.test(thread.id) && (thread.source === "resume" || thread.source === "manual" || thread.source === "process" || thread.source === "launch" || thread.source === "legacy") && typeof thread.confirmedAt === "number" && Number.isFinite(thread.confirmedAt)) binding.thread = {
 				id: thread.id,
@@ -3675,7 +3711,7 @@ function verifiedBindingProcess(binding, table) {
 		live: child
 	};
 }
-function claimedByAnotherWindow(bindingPath, sessionId, cwd, env) {
+function claimedByAnotherWindow(bindingPath, sessionId, cwd, env, existing = false) {
 	const directory = path.join(getHudStateDirectory(env), "bindings");
 	try {
 		for (const name of fs.readdirSync(directory)) {
@@ -3694,6 +3730,7 @@ function claimedByAnotherWindow(bindingPath, sessionId, cwd, env) {
 				continue;
 			}
 			if (!binding.thread || binding.thread.id !== sessionId || binding.cwd !== cwd || !binding.codex || !binding.owner) continue;
+			if (existing && binding.thread.source === "resume") continue;
 			const { reason } = verifiedBindingProcess(binding, readProcessTable([binding.codex.pid, binding.owner.pid]));
 			if (reason !== "process-exited" && reason !== "process-replaced") return true;
 		}
@@ -3736,14 +3773,16 @@ function createLiveBindingResolver(bindingPath, cwd, env = process.env) {
 		}
 		lastVerified = binding;
 		const now = options.now ?? Date.now();
+		const resume = binding.resume ?? /^(?:\S*\/)?codex\s+resume(?:\s|$)/.test(live.command);
 		if (lastCodexBirth !== binding.codex.birth || now - lastCheckedAt >= RECHECK_SESSION_MS) {
 			lastCodexBirth = binding.codex.birth;
 			lastCheckedAt = now;
-			lastEvidence = resolveOwnedProcessSession(live, cwd, env, options.table);
+			lastEvidence = resolveOwnedProcessSession(live, cwd, env, options.table, resume && !binding.thread);
 		}
 		let thread = binding.thread;
 		if (lastEvidence && lastEvidence.status === "confirmed" && (!thread || lastEvidence.source === "tui" && lastEvidence.observedAt > thread.confirmedAt && lastEvidence.sessionId !== thread.id)) {
-			if (claimedByAnotherWindow(bindingPath, lastEvidence.sessionId, cwd, env)) return {
+			const resumed = resume && lastEvidence.source === "tui";
+			if (!resumed && claimedByAnotherWindow(bindingPath, lastEvidence.sessionId, cwd, env)) return {
 				reason: "thread-in-other-window",
 				binding,
 				process: live,
@@ -3751,7 +3790,7 @@ function createLiveBindingResolver(bindingPath, cwd, env = process.env) {
 			};
 			thread = {
 				id: lastEvidence.sessionId,
-				source: "process",
+				source: resumed ? "resume" : "process",
 				confirmedAt: lastEvidence.observedAt
 			};
 			binding = {
@@ -3771,7 +3810,7 @@ function createLiveBindingResolver(bindingPath, cwd, env = process.env) {
 		}
 		const supplied = binding.rolloutPath ? readSessionCandidate(binding.rolloutPath) : null;
 		const rollout = (supplied?.sessionId === thread.id && isRootInProject(supplied, cwd) ? supplied : null) ?? findRootSessionById(cwd, thread.id, getCodexHome(env));
-		if (rollout && claimedByAnotherWindow(bindingPath, thread.id, cwd, env)) return {
+		if (rollout && thread.source !== "resume" && claimedByAnotherWindow(bindingPath, thread.id, cwd, env, true)) return {
 			reason: "thread-in-other-window",
 			binding,
 			process: live,
@@ -8170,4 +8209,4 @@ function summarizeWindowUsage(usage, hiddenReason) {
 
 //#endregion
 export { readLatestLoggedRateLimits as $, resizeHudPane as A, normalizedPath as B, createTmuxRunner as C, hudRenderHeight as D, desiredPaneHeight as E, claimedByAnotherWindow as F, verifiedBindingProcess as G, sessionClaimGuard as H, createLiveBindingResolver as I, findActiveSession as J, waitForNewRootSession as K, createSessionBindingPath as L, BINDING_FILE_PATTERN as M, LATE_DISCOVERY_GRACE_MS as N, readCmuxPaneGeometry as O, acquireSessionDiscoveryLock as P, persistRolloutRateLimits as Q, findLateRootSession as R, createPrivateTmuxSocketPath as S, getLegacyStateDirectory as St, launchNewTmuxSession as T, snapshotRootSessions as U, readSessionBinding as V, updateSessionBinding as W, RolloutParser as X, readSessionCandidate as Y, inspectLoggedRateLimitTargets as Z, canRefreshTmuxWindow as _, processDescendsFrom as _t, runtimeFingerprint as a, refreshAccountUsage as at, reclaimHudState as b, getConfigPath as bt, truncateAnsi as c, findExecutable as ct, loadConfig as d, resolveUsageAccess as dt, readCachedConfiguredExternalUsage as et, reloadConfig as f, findCodexLogDatabase as ft, DEFAULT_GENERAL_EXTERNAL_USAGE_QUERY as g, isSameProcess as gt, DEFAULT_CONFIG as h, resolveSessionEndpoint as ht, runtimeFiles as i, readCachedAccountUsage as it, settleCmuxPaneHeight as j, resizeCmuxPane as k, visibleWidth as l, shellCommand as lt, rawConfigVersion as m, isOfficialOpenAIEndpoint as mt, summarizeWindowUsage as n, resolveUsageData as nt, buildHudState as o, selectAccountUsage as ot, applyConfigMigrations as p, inspectCodexLogSchema as pt, writeSessionBinding as q, watchWindowStatus as r, inspectAccountUsage as rt, renderHud as s, HUD_VERSION as st, readWindowStatus as t, readConfiguredExternalUsage as tt, sliceAnsi as u, shellQuote as ut, identifyLegacyRendererVersion as v, readProcessTable as vt, launchInsideTmux as w, refreshTmuxWindows as x, getHudStateDirectory as xt, inspectTmuxWindows as y, getCodexHome as yt, findRootSessionById as z };
-//# sourceMappingURL=window-status-7REMbske.mjs.map
+//# sourceMappingURL=window-status-aeIIotF0.mjs.map

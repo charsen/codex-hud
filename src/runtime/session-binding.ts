@@ -85,6 +85,7 @@ export interface SessionBinding {
   owner?: ProcessIdentity
   codex?: ProcessIdentity
   cwd?: string
+  resume?: boolean
   thread?: ThreadBinding
 }
 
@@ -122,6 +123,8 @@ export function readSessionBinding(bindingPath: string): SessionBinding | null {
       binding.owner = owner
       binding.codex = codex
       binding.cwd = value.cwd
+      if (typeof value.resume === 'boolean')
+        binding.resume = value.resume
       const thread = object(value.thread)
       if (thread && typeof thread.id === 'string' && SESSION_ID.test(thread.id)
         && (thread.source === 'resume' || thread.source === 'manual' || thread.source === 'process' || thread.source === 'launch' || thread.source === 'legacy')
@@ -201,7 +204,7 @@ export function verifiedBindingProcess(binding: SessionBinding, table: ReadonlyM
   return { reason: 'bound', live: child } as const
 }
 
-export function claimedByAnotherWindow(bindingPath: string, sessionId: string, cwd: string, env: NodeJS.ProcessEnv): boolean {
+export function claimedByAnotherWindow(bindingPath: string, sessionId: string, cwd: string, env: NodeJS.ProcessEnv, existing = false): boolean {
   const directory = path.join(getHudStateDirectory(env), 'bindings')
   try {
     for (const name of fs.readdirSync(directory)) {
@@ -225,6 +228,10 @@ export function claimedByAnotherWindow(bindingPath: string, sessionId: string, c
         continue
       }
       if (!binding.thread || binding.thread.id !== sessionId || binding.cwd !== cwd || !binding.codex || !binding.owner)
+        continue
+      // A resumed viewer may follow a confirmed root without evicting its
+      // original window. New discoveries and manual binds still check every claim.
+      if (existing && binding.thread.source === 'resume')
         continue
       const table = readProcessTable([binding.codex.pid, binding.owner.pid])
       const { reason } = verifiedBindingProcess(binding, table)
@@ -261,17 +268,23 @@ export function createLiveBindingResolver(bindingPath: string, cwd: string, env 
     }
     lastVerified = binding
     const now = options.now ?? Date.now()
+    // Older launchers did not persist the command. Only accept the native
+    // executable followed immediately by the subcommand for those windows.
+    const resume = binding.resume ?? /^(?:\S*\/)?codex\s+resume(?:\s|$)/.test(live.command)
     if (lastCodexBirth !== binding.codex!.birth || now - lastCheckedAt >= RECHECK_SESSION_MS) {
       lastCodexBirth = binding.codex!.birth
       lastCheckedAt = now
-      lastEvidence = resolveOwnedProcessSession(live, cwd, env, options.table)
+      lastEvidence = resolveOwnedProcessSession(live, cwd, env, options.table, resume && !binding.thread)
     }
     let thread = binding.thread
     if (lastEvidence && lastEvidence.status === 'confirmed' && (!thread
       || (lastEvidence.source === 'tui' && lastEvidence.observedAt > thread.confirmedAt && lastEvidence.sessionId !== thread.id))) {
-      if (claimedByAnotherWindow(bindingPath, lastEvidence.sessionId, cwd, env))
+      // The picker supplies no UUID on argv. A PID-scoped TUI observation
+      // identifies the selected root even when the original tmux client detached.
+      const resumed = resume && lastEvidence.source === 'tui'
+      if (!resumed && claimedByAnotherWindow(bindingPath, lastEvidence.sessionId, cwd, env))
         return { reason: 'thread-in-other-window', binding, process: live, rolloutPath: null }
-      thread = { id: lastEvidence.sessionId, source: 'process', confirmedAt: lastEvidence.observedAt }
+      thread = { id: lastEvidence.sessionId, source: resumed ? 'resume' : 'process', confirmedAt: lastEvidence.observedAt }
       binding = { ...binding, rolloutPath: lastEvidence.rolloutPath, thread }
     }
     if (!thread) {
@@ -282,7 +295,7 @@ export function createLiveBindingResolver(bindingPath: string, cwd: string, env 
     const supplied = binding.rolloutPath ? readSessionCandidate(binding.rolloutPath) : null
     const current = supplied?.sessionId === thread.id && isRootInProject(supplied, cwd) ? supplied : null
     const rollout = current ?? findRootSessionById(cwd, thread.id, getCodexHome(env))
-    if (rollout && claimedByAnotherWindow(bindingPath, thread.id, cwd, env))
+    if (rollout && thread.source !== 'resume' && claimedByAnotherWindow(bindingPath, thread.id, cwd, env, true))
       return { reason: 'thread-in-other-window', binding, process: live, rolloutPath: null }
     if (options.write && (binding !== stored || (rollout?.path ?? null) !== binding.rolloutPath)) {
       const updated = { ...binding, rolloutPath: rollout?.path ?? null }

@@ -379,6 +379,30 @@ describe('session endpoint resolution', () => {
     expect(resolveOwnedProcessSession(root, home, { CODEX_HOME: home }, new Map([[root.pid, root]]))).toBeNull()
   })
 
+  it('requires a unique capability marker during this picker’s own initial frame', () => {
+    const row = { ts: 1400, processUuid: 'pid:51001:tui', threadId: null, target: 'codex_tui::app::startup' }
+    const home = codexHomeWithLogs([
+      { ...row, body: 'connected app-server platform has_platform_family=true' },
+      { ...row, tsNanos: 100_000_000, body: 'tui startup initial frame scheduled duration_ms=110' },
+    ])
+    const id = '00000000-0000-4000-8000-000000000001'
+    const dir = path.join(home, 'tui-thread-reference-capabilities')
+    fs.mkdirSync(dir)
+    const file = path.join(dir, id)
+    fs.writeFileSync(file, '')
+    addStateThreads(home, [{ id, rolloutPath: path.join(home, 'rollout.jsonl'), cwd: home }])
+    const root = fakeProcess(51001, 1)
+    const inspect = (picker: boolean) => resolveOwnedProcessSession(root, home, { CODEX_HOME: home }, new Map([[root.pid, root]]), picker)
+    expect(inspect(true)).toBeNull()
+    fs.utimesSync(file, 1400.05, 1400.05)
+    expect(inspect(false)).toBeNull()
+    expect(inspect(true)).toMatchObject({ sessionId: id, source: 'tui' })
+    const peer = path.join(dir, '00000000-0000-4000-8000-000000000002')
+    fs.writeFileSync(peer, '')
+    fs.utimesSync(peer, 1400.07, 1400.07)
+    expect(inspect(true)).toBeNull()
+  })
+
   it('finds evidence in the npm child family without borrowing adjacent windows', () => {
     const home = codexHomeWithLogs([
       { ts: 1_420, processUuid: 'pid:51003:daemon', threadId: 'thread-mine', target: 'session', body: '' },
