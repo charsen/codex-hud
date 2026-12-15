@@ -1,5 +1,10 @@
 # Notes
 
+## 2026-12-16
+
+- A detached tmux client can leave its Codex process alive. A second client resuming that same confirmed root used to show an ownership warning. Keep the original binding and allow an explicit resume ID or the resume process’s own TUI evidence to confirm the same root. Ordinary discovery and manual binds still reject claimed roots.
+- Shared-server picker logs can omit the thread ID and older startup events can expire. When the ID is missing, check for one capability marker between the same process’s connection and initial frame events, then verify the project and root metadata. A marker timestamp on its own cannot identify the window.
+
 ## 2026-12-13
 
 - Symptom: weekly quota disappeared in a long-running built-in OpenAI session after an unrelated config rewrite. Without endpoint logs, the freshness guard also disabled the independent account reader. Keep rollout and log trust separate from the pinned ChatGPT account query. Verify both the plugin and managed doctors against the same project because their runtime copies may differ.

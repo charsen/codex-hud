@@ -2,7 +2,9 @@ import type { LiveProcess } from './process-identity.js'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as endpoint from '../codex/session-endpoint.js'
+import { readProcessTable } from './process-identity.js'
 import {
   createLiveBindingResolver,
   createSessionBindingPath,
@@ -241,6 +243,40 @@ describe('managed session binding', () => {
     expect(resolve({ table, write: true })).toMatchObject({ reason: 'bound', rolloutPath: restored })
     table.set(codex.pid, { ...codex, birth: String(now + 10_000) })
     expect(resolve({ table })).toMatchObject({ reason: 'process-replaced', rolloutPath: null })
+  })
+
+  it('lets confirmed resume viewers follow the same root without displacing the original HUD', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-resume-'))
+    directories.push(home)
+    const cwd = normalizedPath(home)
+    const env = { CODEX_HOME: home }
+    const original = createSessionBindingPath(cwd, env)
+    const viewer = createSessionBindingPath(cwd, env)
+    const rolloutPath = writeSession(home, 'ours', cwd, new Date().toISOString())
+    const table = readProcessTable([process.pid, process.ppid])!
+    const owner = table.get(process.ppid)!
+    const codex = table.get(process.pid)!
+    const base = { cwd, owner, codex, codexPid: codex.pid, rolloutPath }
+    const thread = { id: 'ours', confirmedAt: Date.now(), source: 'launch' as const }
+    writeSessionBinding(original, { ...base, thread })
+    const inspect = (file: string) => createLiveBindingResolver(file, cwd, env)({ table, write: true })
+    const evidence = vi.spyOn(endpoint, 'resolveOwnedProcessSession').mockReturnValue(null)
+    writeSessionBinding(viewer, { ...base, thread: { ...thread, source: 'resume' } })
+    expect(inspect(viewer).reason).toBe('bound')
+    expect(inspect(original).reason).toBe('bound')
+    const selected = { status: 'confirmed' as const, sessionId: 'ours', rolloutPath, observedAt: Date.now() }
+    writeSessionBinding(viewer, { ...base, rolloutPath: null, resume: true })
+    evidence.mockReturnValue({ ...selected, source: 'process' })
+    expect(inspect(viewer).reason).toBe('thread-in-other-window')
+    evidence.mockReturnValue({ ...selected, source: 'tui' })
+    expect(inspect(viewer)).toMatchObject({ reason: 'bound', rolloutPath })
+    expect(readSessionBinding(viewer)?.thread?.source).toBe('resume')
+    evidence.mockReturnValue(null)
+    expect(inspect(viewer).reason).toBe('bound')
+    expect(inspect(original).reason).toBe('bound')
+    writeSessionBinding(viewer, { ...base, rolloutPath: null, resume: false })
+    evidence.mockReturnValue({ ...selected, source: 'tui' })
+    expect(inspect(viewer).reason).toBe('thread-in-other-window')
   })
 
   it('stops rollout discovery when the launch is aborted', async () => {

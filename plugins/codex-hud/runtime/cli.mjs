@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { $ as readLatestLoggedRateLimits, B as normalizedPath, C as createTmuxRunner, F as claimedByAnotherWindow, G as verifiedBindingProcess, H as sessionClaimGuard, I as createLiveBindingResolver, J as findActiveSession, K as waitForNewRootSession, L as createSessionBindingPath, M as BINDING_FILE_PATTERN, N as LATE_DISCOVERY_GRACE_MS, P as acquireSessionDiscoveryLock, Q as persistRolloutRateLimits, R as findLateRootSession, S as createPrivateTmuxSocketPath, St as getLegacyStateDirectory, T as launchNewTmuxSession, U as snapshotRootSessions, V as readSessionBinding, W as updateSessionBinding, X as RolloutParser, Y as readSessionCandidate, Z as inspectLoggedRateLimitTargets, _ as canRefreshTmuxWindow, _t as processDescendsFrom, a as runtimeFingerprint, at as refreshAccountUsage, b as reclaimHudState, bt as getConfigPath, ct as findExecutable, d as loadConfig, dt as resolveUsageAccess, ft as findCodexLogDatabase, g as DEFAULT_GENERAL_EXTERNAL_USAGE_QUERY, gt as isSameProcess, h as DEFAULT_CONFIG, ht as resolveSessionEndpoint, i as runtimeFiles, lt as shellCommand, m as rawConfigVersion, mt as isOfficialOpenAIEndpoint, n as summarizeWindowUsage, nt as resolveUsageData, o as buildHudState, ot as selectAccountUsage, p as applyConfigMigrations, pt as inspectCodexLogSchema, q as writeSessionBinding, rt as inspectAccountUsage, s as renderHud, st as HUD_VERSION, t as readWindowStatus, tt as readConfiguredExternalUsage, ut as shellQuote, v as identifyLegacyRendererVersion, vt as readProcessTable, w as launchInsideTmux, x as refreshTmuxWindows, xt as getHudStateDirectory, y as inspectTmuxWindows, yt as getCodexHome, z as findRootSessionById } from "./window-status-7REMbske.mjs";
+import { $ as readLatestLoggedRateLimits, B as normalizedPath, C as createTmuxRunner, F as claimedByAnotherWindow, G as verifiedBindingProcess, H as sessionClaimGuard, I as createLiveBindingResolver, J as findActiveSession, K as waitForNewRootSession, L as createSessionBindingPath, M as BINDING_FILE_PATTERN, N as LATE_DISCOVERY_GRACE_MS, P as acquireSessionDiscoveryLock, Q as persistRolloutRateLimits, R as findLateRootSession, S as createPrivateTmuxSocketPath, St as getLegacyStateDirectory, T as launchNewTmuxSession, U as snapshotRootSessions, V as readSessionBinding, W as updateSessionBinding, X as RolloutParser, Y as readSessionCandidate, Z as inspectLoggedRateLimitTargets, _ as canRefreshTmuxWindow, _t as processDescendsFrom, a as runtimeFingerprint, at as refreshAccountUsage, b as reclaimHudState, bt as getConfigPath, ct as findExecutable, d as loadConfig, dt as resolveUsageAccess, ft as findCodexLogDatabase, g as DEFAULT_GENERAL_EXTERNAL_USAGE_QUERY, gt as isSameProcess, h as DEFAULT_CONFIG, ht as resolveSessionEndpoint, i as runtimeFiles, lt as shellCommand, m as rawConfigVersion, mt as isOfficialOpenAIEndpoint, n as summarizeWindowUsage, nt as resolveUsageData, o as buildHudState, ot as selectAccountUsage, p as applyConfigMigrations, pt as inspectCodexLogSchema, q as writeSessionBinding, rt as inspectAccountUsage, s as renderHud, st as HUD_VERSION, t as readWindowStatus, tt as readConfiguredExternalUsage, ut as shellQuote, v as identifyLegacyRendererVersion, vt as readProcessTable, w as launchInsideTmux, x as refreshTmuxWindows, xt as getHudStateDirectory, y as inspectTmuxWindows, yt as getCodexHome, z as findRootSessionById } from "./window-status-aeIIotF0.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import process$1, { stdin, stdout } from "node:process";
@@ -2789,8 +2789,9 @@ async function runCodexChild(args, sessionName, waitForClient = false, cwd = pro
 	if (!codex) return 127;
 	if (waitForClient && sessionName && env.TMUX) waitForTmuxClient(sessionName);
 	const codexHome = getCodexHome(env);
+	const resume = isResumeInvocation(args);
 	const requestedSessionId = bindingPath ? explicitResumeSessionId(args) : null;
-	const release = bindingPath && !isResumeInvocation(args) ? await acquireSessionDiscoveryLock(cwd, env) : null;
+	const release = bindingPath && !resume ? await acquireSessionDiscoveryLock(cwd, env) : null;
 	const snapshot = release ? snapshotRootSessions(cwd, codexHome) : null;
 	const startedAt = Date.now();
 	const child = spawn(codex, args, {
@@ -2825,6 +2826,7 @@ async function runCodexChild(args, sessionName, waitForClient = false, cwd = pro
 						birth: processIdentity.birth
 					},
 					codexPid: processIdentity.pid,
+					resume,
 					rolloutPath: requested?.path ?? null,
 					thread: requestedSessionId ? {
 						id: requestedSessionId,

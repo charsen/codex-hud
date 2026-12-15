@@ -356,10 +356,11 @@ export async function runCodexChild(
     waitForTmuxClient(sessionName)
   }
   const codexHome = getCodexHome(env)
+  const resume = isResumeInvocation(args)
   const requestedSessionId = bindingPath ? explicitResumeSessionId(args) : null
   // The shared server sometimes owns the thread. A dedicated new launch can
   // claim one unique root from its guarded startup window, once only.
-  const release = bindingPath && !isResumeInvocation(args) ? await acquireSessionDiscoveryLock(cwd, env) : null
+  const release = bindingPath && !resume ? await acquireSessionDiscoveryLock(cwd, env) : null
   const snapshot = release ? snapshotRootSessions(cwd, codexHome) : null
   const startedAt = Date.now()
   const child = spawn(codex, args, { cwd, stdio: 'inherit', env })
@@ -386,6 +387,7 @@ export async function runCodexChild(
           owner: { pid: owner.pid, birth: owner.birth },
           codex: { pid: processIdentity.pid, birth: processIdentity.birth },
           codexPid: processIdentity.pid,
+          resume,
           rolloutPath: requested?.path ?? null,
           thread: requestedSessionId ? { id: requestedSessionId, source: 'resume', confirmedAt: startedAt } : undefined,
         })
