@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## 0.11.2 - 2026-12-27
+
 ### Fixed
 
 - Recover shared-daemon resume ownership and in-process transcript switches when current Codex writes TUI logs to `~/.codex/log/tui/*.log` instead of SQLite, even when the SQLite log database is absent. Read only the log file held open by the verified Codex process, keep the unique capability-marker time-window check, and trust only structured active-transcript thread ids rather than arbitrary text.
