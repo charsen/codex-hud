@@ -3,6 +3,7 @@
 ## 2026-12-27
 
 - Symptom: Codex launches fail with `app-server control socket points to a missing file`, then succeed after a daemon restart. Cause: Codex links `~/.codex/app-server-control/app-server-control.sock` to `/private/tmp/codex-daemon-<uid>/...`; external `/tmp` cleanup or a reboot removes the target while the daemon process keeps the unlinked socket open. Fix: detach from the shared daemon only for that launch by prepending Codex's `--no-daemon` when the socket is dangling, preserving existing sessions; doctor points to `codex app-server daemon restart` for later repair. Also align top-level non-interactive commands and option-with-value parsing so HUD does not wrap `queue`/`exec`/`doctor` or misread `-a`, `--add-dir`, `--env`, and remote options.
+- Symptom: a second HUD window resuming the same shared-daemon thread stays on `HUD · 会话归属尚未确认`, or a running window stays on an old thread after an in-process switch. Cause: Codex 0.180 writes TUI startup and transcript events to a per-process `~/.codex/log/tui/*.log` file, while the ownership resolver queried only `logs_2.sqlite`. Fix: read only the TUI log file currently held open by the verified Codex PID (via `/proc` or `lsof`); use the unique capability marker between its connect and initial-frame timestamps for the picker, and structured `loading older transcript history page thread_id=` lines for in-process switches. The file path works without any SQLite log database, and existing resume viewers may follow a confirmed root without displacing the original window.
 
 ## 2026-12-16
 

@@ -893,6 +893,7 @@ const CACHE_MAX_AGE_MS$2 = 30 * 6e4;
 const CACHE_MAX_ENTRIES$2 = 256;
 const DATABASE_CACHE_MS = 3e4;
 const DATABASE_CACHE_MAX_ENTRIES = 32;
+const TUI_LOG_PATH_CACHE_MS = 6e4;
 const STORED_ENDPOINT_MAX_AGE_MS = 720 * 60 * 6e4;
 const STORED_ENDPOINT_MAX_ENTRIES = 256;
 const STORED_ENDPOINT_MAX_BYTES = 4 * 1024;
@@ -900,6 +901,7 @@ const NEWEST_FIRST = "ORDER BY ts DESC, id DESC LIMIT 1";
 const WEBSOCKET_CONNECTED = "successfully connected to websocket: ";
 const endpointCache = /* @__PURE__ */ new Map();
 const databaseCache = /* @__PURE__ */ new Map();
+const tuiLogPathCache = /* @__PURE__ */ new Map();
 function storedEndpointDirectory(env) {
 	return path.join(getHudStateDirectory(env), "session-endpoints");
 }
@@ -1136,19 +1138,147 @@ function processFamily(pid) {
 function shellSql(value) {
 	return value.replaceAll("'", "''");
 }
-function resumedThread(home, logs, member) {
-	const rows = query(logs, [
-		"SELECT ts * 1000 + ts_nanos / 1000000,",
-		"CASE WHEN feedback_log_body LIKE 'connected app-server platform%' THEN 'connect'",
-		"WHEN feedback_log_body LIKE 'tui startup initial frame scheduled%' THEN 'frame' END",
-		`FROM logs WHERE thread_id IS NULL AND ${processRange(member.pid)}`,
-		`AND ts > ${Math.floor(member.startedAt / 1e3)} AND target = 'codex_tui::app::startup'`,
-		"ORDER BY ts, ts_nanos LIMIT 3;"
-	].join(" ")).filter(Boolean);
-	if (rows.length !== 2 || !rows[0]?.endsWith("|connect") || !rows[1]?.endsWith("|frame")) return null;
-	const start = Number(rows[0].split("|")[0]);
-	const end = Number(rows[1].split("|")[0]);
-	if (!(end >= start && end - start <= 1e3)) return null;
+/** Parse the startup pair Codex writes to its per-process TUI log. */
+function parseTuiLogStartupWindow(content) {
+	let connectedAt = null;
+	for (const line of content.split(/\r?\n/)) {
+		const stamp = /^(\d{4}-\d{2}-\d{2}T\S+)\s+/.exec(line);
+		const observedAt = stamp ? Date.parse(stamp[1]) : NaN;
+		if (!Number.isFinite(observedAt)) continue;
+		if (line.includes("connected app-server platform")) {
+			connectedAt ??= observedAt;
+			continue;
+		}
+		if (connectedAt !== null && line.includes("tui startup initial frame scheduled")) return observedAt >= connectedAt && observedAt - connectedAt <= 1e3 ? {
+			start: connectedAt,
+			end: observedAt
+		} : null;
+	}
+	return null;
+}
+const TUI_LOG_HEAD_BYTES = 64 * 1024;
+function readTuiLogStartupWindow(filePath) {
+	let fd = null;
+	try {
+		const stat = fs.statSync(filePath);
+		if (!stat.isFile() || stat.size === 0) return null;
+		const length = Math.min(stat.size, TUI_LOG_HEAD_BYTES);
+		const buffer = Buffer.allocUnsafe(length);
+		fd = fs.openSync(filePath, "r");
+		const bytes = fs.readSync(fd, buffer, 0, length, 0);
+		return parseTuiLogStartupWindow(buffer.subarray(0, bytes).toString("utf8"));
+	} catch {
+		return null;
+	} finally {
+		if (fd !== null) try {
+			fs.closeSync(fd);
+		} catch {}
+	}
+}
+function canonicalPath(value) {
+	try {
+		return fs.realpathSync.native(value);
+	} catch {
+		return path.resolve(value);
+	}
+}
+/** Only logs currently held open by this Codex process are usable evidence. */
+function openCodexTuiLogPaths(codexHome, pid) {
+	const directory = canonicalPath(path.join(codexHome, "log", "tui"));
+	const cacheKey = `${directory}:${pid}`;
+	const cached = tuiLogPathCache.get(cacheKey);
+	if (cached && Date.now() - cached.at < TUI_LOG_PATH_CACHE_MS) return [...cached.paths];
+	const paths = /* @__PURE__ */ new Set();
+	const accept = (value) => {
+		const candidate = canonicalPath(value);
+		if (candidate.endsWith(".log") && path.dirname(candidate) === directory) paths.add(candidate);
+	};
+	if (process.platform === "linux") {
+		try {
+			for (const fd of fs.readdirSync(`/proc/${pid}/fd`)) try {
+				accept(fs.readlinkSync(`/proc/${pid}/fd/${fd}`));
+			} catch {}
+		} catch {
+			tuiLogPathCache.delete(cacheKey);
+			return [];
+		}
+		const result = [...paths];
+		tuiLogPathCache.set(cacheKey, {
+			at: Date.now(),
+			paths: result
+		});
+		return [...result];
+	}
+	let lsof = "lsof";
+	for (const candidate of ["/usr/sbin/lsof", "/usr/bin/lsof"]) try {
+		fs.accessSync(candidate, fs.constants.X_OK);
+		lsof = candidate;
+		break;
+	} catch {}
+	const result = spawnSync(lsof, [
+		"-a",
+		"-p",
+		String(pid),
+		"-Fn"
+	], {
+		encoding: "utf8",
+		stdio: [
+			"ignore",
+			"pipe",
+			"ignore"
+		],
+		timeout: QUERY_TIMEOUT_MS$1,
+		maxBuffer: 1024 * 1024
+	});
+	if (result.status !== 0 || typeof result.stdout !== "string") {
+		tuiLogPathCache.delete(cacheKey);
+		return [];
+	}
+	for (const line of result.stdout.split("\n")) if (line.startsWith("n")) accept(line.slice(1));
+	const resultPaths = [...paths];
+	tuiLogPathCache.set(cacheKey, {
+		at: Date.now(),
+		paths: resultPaths
+	});
+	return [...resultPaths];
+}
+const TUI_LATEST_THREAD = /^(\d{4}-\d{2}-\d{2}T\S+)\s+\S+\s+loading older transcript history page thread_id=([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b/i;
+const TUI_LOG_TAIL_BYTES = 128 * 1024;
+/** Parse the newest explicit active-transcript thread id from a TUI log tail. */
+function parseTuiLogLatestThread(content) {
+	let latest = null;
+	for (const line of content.split(/\r?\n/)) {
+		const match = TUI_LATEST_THREAD.exec(line);
+		if (!match) continue;
+		const observedAt = Date.parse(match[1]);
+		if (!Number.isFinite(observedAt)) continue;
+		latest = {
+			id: match[2].toLowerCase(),
+			observedAt
+		};
+	}
+	return latest;
+}
+function readTuiLogLatestThread(filePath, startedAt) {
+	let fd = null;
+	try {
+		const stat = fs.statSync(filePath);
+		if (!stat.isFile() || stat.size === 0) return null;
+		const length = Math.min(stat.size, TUI_LOG_TAIL_BYTES);
+		const buffer = Buffer.allocUnsafe(length);
+		fd = fs.openSync(filePath, "r");
+		const bytes = fs.readSync(fd, buffer, 0, length, stat.size - length);
+		const latest = parseTuiLogLatestThread(buffer.subarray(0, bytes).toString("utf8"));
+		return latest && latest.observedAt >= startedAt - 1e3 ? latest : null;
+	} catch {
+		return null;
+	} finally {
+		if (fd !== null) try {
+			fs.closeSync(fd);
+		} catch {}
+	}
+}
+function uniqueCapabilityMarker(home, start, end) {
 	const directory = path.join(home, "tui-thread-reference-capabilities");
 	try {
 		const ids = fs.readdirSync(directory).filter((id) => {
@@ -1156,34 +1286,60 @@ function resumedThread(home, logs, member) {
 			const stat = fs.lstatSync(path.join(directory, id));
 			return stat.isFile() && stat.mtimeMs >= start && stat.mtimeMs < end + 1;
 		});
-		if (ids.length === 1) return {
-			id: ids[0],
-			observedAt: end,
-			source: "tui"
-		};
-	} catch {}
-	return null;
+		return ids.length === 1 ? ids[0] : null;
+	} catch {
+		return null;
+	}
+}
+function resumedThread(home, logs, member, tuiLogPaths = openCodexTuiLogPaths) {
+	const rows = logs ? query(logs, [
+		"SELECT ts * 1000 + ts_nanos / 1000000,",
+		"CASE WHEN feedback_log_body LIKE 'connected app-server platform%' THEN 'connect'",
+		"WHEN feedback_log_body LIKE 'tui startup initial frame scheduled%' THEN 'frame' END",
+		`FROM logs WHERE thread_id IS NULL AND ${processRange(member.pid)}`,
+		`AND ts > ${Math.floor(member.startedAt / 1e3)} AND target = 'codex_tui::app::startup'`,
+		"ORDER BY ts, ts_nanos LIMIT 3;"
+	].join(" ")).filter(Boolean) : [];
+	let window = rows.length === 2 && rows[0]?.endsWith("|connect") && rows[1]?.endsWith("|frame") ? {
+		start: Number(rows[0].split("|")[0]),
+		end: Number(rows[1].split("|")[0])
+	} : null;
+	if (window && !(window.end >= window.start && window.end - window.start <= 1e3)) window = null;
+	if (!window) for (const logPath of tuiLogPaths(home, member.pid)) {
+		const candidate = readTuiLogStartupWindow(logPath);
+		if (!candidate || candidate.start < member.startedAt - 1e3) continue;
+		if (window && (window.start !== candidate.start || window.end !== candidate.end)) return null;
+		window = candidate;
+	}
+	if (!window) return null;
+	const id = uniqueCapabilityMarker(home, window.start, window.end);
+	return id ? {
+		id,
+		observedAt: window.end,
+		source: "tui"
+	} : null;
 }
 /** Find thread evidence emitted by this launch's Codex processes. */
-function resolveOwnedProcessSession(codex, cwd, env = process.env, table = readProcessTable(), resumePicker = false) {
+function resolveOwnedProcessSession(codex, cwd, env = process.env, table = readProcessTable(), resumePicker = false, tuiLogPaths = openCodexTuiLogPaths) {
 	const home = getCodexHome(env);
 	const logs = findCodexLogDatabase(home);
 	const state = findCodexStateDatabase(home);
-	if (!logs || !state || !table || !isSameProcess(codex, table.get(codex.pid))) return null;
+	if (!state || !table || !isSameProcess(codex, table.get(codex.pid))) return null;
 	const family = /* @__PURE__ */ new Map([[codex.pid, codex]]);
 	for (const parent of family.values()) for (const child of table.values()) if (child.parentPid === parent.pid && /(?:^|[/ ])codex(?:\.js)?(?: |$)/.test(child.command)) {
 		family.set(child.pid, child);
 		if (family.size > 16) return null;
 	}
-	const evidence = query(logs, [
+	const ranges = [...family.values()].map((member) => `(${processRange(member.pid)} AND ts > ${Math.floor(member.startedAt / 1e3)})`).join(" OR ");
+	const evidence = (logs ? query(logs, [
 		"SELECT printf('%s|%d|%d|%s', thread_id, ts, ts_nanos,",
 		"             CASE WHEN target LIKE 'codex_tui::%' THEN 'tui' ELSE 'process' END)",
 		"  FROM logs",
 		" WHERE thread_id IS NOT NULL",
-		`   AND (${[...family.values()].map((member) => `(${processRange(member.pid)} AND ts > ${Math.floor(member.startedAt / 1e3)})`).join(" OR ")})`,
+		`   AND (${ranges})`,
 		" ORDER BY ts DESC, ts_nanos DESC, id DESC",
 		" LIMIT 128;"
-	].join("\n"), QUERY_TIMEOUT_MS$1).flatMap((row) => {
+	].join("\n"), QUERY_TIMEOUT_MS$1) : []).flatMap((row) => {
 		const [id, seconds, nanos, source] = row.split("|");
 		const observedAt = Number(seconds) * 1e3 + Math.floor(Number(nanos) / 1e6);
 		return id && SESSION_ID_PATTERN.test(id) && Number.isFinite(observedAt) && (source === "tui" || source === "process") ? [{
@@ -1192,9 +1348,23 @@ function resolveOwnedProcessSession(codex, cwd, env = process.env, table = readP
 			source
 		}] : [];
 	});
+	if (evidence.length === 0 || evidence.every((item) => item.source !== "tui")) {
+		const fileEvidence = /* @__PURE__ */ new Map();
+		for (const member of family.values()) for (const logPath of tuiLogPaths(home, member.pid)) {
+			const latest = readTuiLogLatestThread(logPath, member.startedAt);
+			if (!latest) continue;
+			const previous = fileEvidence.get(latest.id);
+			if (!previous || latest.observedAt > previous.observedAt) fileEvidence.set(latest.id, {
+				...latest,
+				source: "tui"
+			});
+		}
+		evidence.push(...fileEvidence.values());
+		evidence.sort((left, right) => right.observedAt - left.observedAt);
+	}
 	if (resumePicker && evidence.length === 0) {
 		for (const member of family.values()) {
-			const selected = resumedThread(home, logs, member);
+			const selected = resumedThread(home, logs, member, tuiLogPaths);
 			if (selected) evidence.push(selected);
 		}
 		if (evidence.length > 1) return { status: "ambiguous" };
@@ -8209,4 +8379,4 @@ function summarizeWindowUsage(usage, hiddenReason) {
 
 //#endregion
 export { readLatestLoggedRateLimits as $, resizeHudPane as A, normalizedPath as B, createTmuxRunner as C, hudRenderHeight as D, desiredPaneHeight as E, claimedByAnotherWindow as F, verifiedBindingProcess as G, sessionClaimGuard as H, createLiveBindingResolver as I, findActiveSession as J, waitForNewRootSession as K, createSessionBindingPath as L, BINDING_FILE_PATTERN as M, LATE_DISCOVERY_GRACE_MS as N, readCmuxPaneGeometry as O, acquireSessionDiscoveryLock as P, persistRolloutRateLimits as Q, findLateRootSession as R, createPrivateTmuxSocketPath as S, getLegacyStateDirectory as St, launchNewTmuxSession as T, snapshotRootSessions as U, readSessionBinding as V, updateSessionBinding as W, RolloutParser as X, readSessionCandidate as Y, inspectLoggedRateLimitTargets as Z, canRefreshTmuxWindow as _, processDescendsFrom as _t, runtimeFingerprint as a, refreshAccountUsage as at, reclaimHudState as b, getConfigPath as bt, truncateAnsi as c, findExecutable as ct, loadConfig as d, resolveUsageAccess as dt, readCachedConfiguredExternalUsage as et, reloadConfig as f, findCodexLogDatabase as ft, DEFAULT_GENERAL_EXTERNAL_USAGE_QUERY as g, isSameProcess as gt, DEFAULT_CONFIG as h, resolveSessionEndpoint as ht, runtimeFiles as i, readCachedAccountUsage as it, settleCmuxPaneHeight as j, resizeCmuxPane as k, visibleWidth as l, shellCommand as lt, rawConfigVersion as m, isOfficialOpenAIEndpoint as mt, summarizeWindowUsage as n, resolveUsageData as nt, buildHudState as o, selectAccountUsage as ot, applyConfigMigrations as p, inspectCodexLogSchema as pt, writeSessionBinding as q, watchWindowStatus as r, inspectAccountUsage as rt, renderHud as s, HUD_VERSION as st, readWindowStatus as t, readConfiguredExternalUsage as tt, sliceAnsi as u, shellQuote as ut, identifyLegacyRendererVersion as v, readProcessTable as vt, launchInsideTmux as w, refreshTmuxWindows as x, getHudStateDirectory as xt, inspectTmuxWindows as y, getCodexHome as yt, findRootSessionById as z };
-//# sourceMappingURL=window-status-n2V6td5Z.mjs.map
+//# sourceMappingURL=window-status-9DCoUSc9.mjs.map
