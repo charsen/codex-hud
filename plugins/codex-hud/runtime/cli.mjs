@@ -2491,7 +2491,7 @@ function codexControlSocketState(env = process$1.env) {
 	}
 }
 function codexExitMessage(code, env = process$1.env) {
-	if (codexControlSocketState(env) === "dangling") return `Codex exited with status ${code}. The local Codex app-server control socket points to a missing file. Restart the Codex daemon after saving active sessions.`;
+	if (codexControlSocketState(env) === "dangling") return `Codex exited with status ${code}. The local Codex app-server control socket points to a missing file. Retry with --no-daemon, or restart the Codex daemon after saving active sessions.`;
 	return `Codex exited with status ${code}. Use codex --no-hud to see the native error.`;
 }
 function failurePath(env = process$1.env) {
@@ -2535,20 +2535,56 @@ function readLatestHudLaunchFailure(env = process$1.env) {
 //#region src/runtime/launcher.ts
 const CODEX_OPTIONS_WITH_VALUES = /* @__PURE__ */ new Set([
 	"-C",
+	"-a",
 	"-c",
 	"-i",
 	"-m",
 	"-p",
+	"--add-dir",
 	"--ask-for-approval",
 	"--cd",
 	"--config",
 	"--disable",
 	"--enable",
+	"--env",
 	"--image",
 	"--local-provider",
 	"--model",
 	"--profile",
+	"--remote",
+	"--remote-auth-token-env",
 	"--sandbox"
+]);
+const INTERACTIVE_DAEMON_COMMANDS = /* @__PURE__ */ new Set(["fork", "resume"]);
+const CODEX_TOP_LEVEL_COMMANDS = /* @__PURE__ */ new Set([
+	"agents",
+	"app",
+	"app-server",
+	"apply",
+	"archive",
+	"cloud",
+	"completion",
+	"debug",
+	"delete",
+	"doctor",
+	"exec",
+	"exec-server",
+	"features",
+	"fork",
+	"help",
+	"login",
+	"logout",
+	"mcp",
+	"migrate-nfs-db",
+	"migrate-rollouts",
+	"plugin",
+	"queue",
+	"remote-control",
+	"resume",
+	"review",
+	"sandbox",
+	"unarchive",
+	"update"
 ]);
 function removeFile(filePath) {
 	try {
@@ -2569,6 +2605,24 @@ function resumeCommandIndex(args) {
 }
 function isResumeInvocation(args) {
 	return resumeCommandIndex(args) >= 0;
+}
+function supportsNoDaemonFallback(args) {
+	for (let index = 0; index < args.length; index += 1) {
+		const argument = args[index];
+		if (argument === "--") return true;
+		if (argument === "--cloud" || argument === "--no-daemon" || argument === "--remote" || argument.startsWith("--remote=") || argument === "--remote-auth-token-env" || argument.startsWith("--remote-auth-token-env=")) return false;
+		if (CODEX_OPTIONS_WITH_VALUES.has(argument)) {
+			index += 1;
+			continue;
+		}
+		if (argument.startsWith("-")) continue;
+		return !CODEX_TOP_LEVEL_COMMANDS.has(argument) || INTERACTIVE_DAEMON_COMMANDS.has(argument);
+	}
+	return true;
+}
+function codexLaunchArgs(args, env = process$1.env) {
+	if (codexControlSocketState(env) !== "dangling" || !supportsNoDaemonFallback(args)) return args;
+	return ["--no-daemon", ...args];
 }
 function explicitResumeSessionId(args) {
 	const commandIndex = resumeCommandIndex(args);
@@ -2626,6 +2680,8 @@ function runtimePaths() {
 async function launchCodex(options) {
 	const env = options.env ?? process$1.env;
 	const backend = options.backend ?? "auto";
+	const codexArgs = codexLaunchArgs(options.codexArgs, env);
+	if (codexArgs !== options.codexArgs) process$1.stderr.write("Codex HUD: the Codex app-server control socket is stale; starting this session with --no-daemon. Existing sessions are left untouched.\n");
 	const codex = findExecutable("codex", env);
 	if (!codex) throw new Error("Codex executable not found. Install @openai/codex or set CODEX_HUD_CODEX_BIN.");
 	const runDirect = () => {
@@ -2634,7 +2690,7 @@ async function launchCodex(options) {
 			sessionName: null,
 			hudPaneId: null,
 			socketPath: null,
-			exitCode: spawnSync(codex, options.codexArgs, {
+			exitCode: spawnSync(codex, codexArgs, {
 				cwd: options.cwd,
 				env,
 				stdio: "inherit"
@@ -2645,7 +2701,7 @@ async function launchCodex(options) {
 	const paths = runtimePaths();
 	const launchedAfter = /* @__PURE__ */ new Date();
 	const bindingPath = createSessionBindingPath(options.cwd, env);
-	const allowModifiedSession = isResumeInvocation(options.codexArgs);
+	const allowModifiedSession = isResumeInvocation(codexArgs);
 	if (!env.TMUX && !options.detached && (backend === "auto" || backend === "cmux") && isCmuxEnvironment(env)) {
 		const cmux = findExecutable("cmux", env);
 		if (!cmux) {
@@ -2688,7 +2744,7 @@ async function launchCodex(options) {
 		};
 		const disposeTerminationCleanup = installTerminationCleanup(cleanup);
 		try {
-			const exitCode = await runCodexChild(options.codexArgs, null, false, options.cwd, bindingPath, env);
+			const exitCode = await runCodexChild(codexArgs, null, false, options.cwd, bindingPath, env);
 			return {
 				backend: "cmux",
 				sessionName: null,
@@ -2717,7 +2773,7 @@ async function launchCodex(options) {
 			cwd: options.cwd,
 			cliPath: paths.cliPath,
 			renderCliPath: paths.renderCliPath,
-			codexArgs: options.codexArgs,
+			codexArgs,
 			height: options.height,
 			detached: options.detached,
 			launchedAfter,
@@ -2737,7 +2793,7 @@ async function launchCodex(options) {
 				"--session-binding",
 				bindingPath,
 				"--",
-				...options.codexArgs
+				...codexArgs
 			], {
 				cwd: options.cwd,
 				env,
@@ -2926,32 +2982,54 @@ function waitForTmuxClient(sessionName, timeoutMs = 3e4, probe = defaultClientPr
 //#endregion
 //#region src/runtime/passthrough.ts
 const NON_INTERACTIVE_COMMANDS = /* @__PURE__ */ new Set([
+	"agents",
 	"app-server",
 	"app",
 	"apply",
+	"archive",
 	"cloud",
 	"completion",
 	"debug",
+	"delete",
+	"doctor",
 	"exec",
+	"exec-server",
 	"features",
+	"help",
 	"login",
 	"logout",
 	"mcp",
 	"mcp-server",
+	"migrate-nfs-db",
+	"migrate-rollouts",
 	"plugin",
+	"queue",
 	"review",
-	"sandbox"
+	"remote-control",
+	"sandbox",
+	"unarchive",
+	"update"
 ]);
 const OPTIONS_WITH_VALUES = /* @__PURE__ */ new Set([
 	"-C",
+	"-a",
 	"-c",
+	"-i",
 	"-m",
 	"-p",
+	"--add-dir",
 	"--ask-for-approval",
 	"--cd",
 	"--config",
+	"--disable",
+	"--enable",
+	"--env",
+	"--image",
+	"--local-provider",
 	"--model",
 	"--profile",
+	"--remote",
+	"--remote-auth-token-env",
 	"--sandbox"
 ]);
 function shouldBypassHud(args) {
@@ -3218,7 +3296,7 @@ async function main(args = process$1.argv.slice(2)) {
 				console.log(`  ${window.backend} ${window.pane} · ${window.current ? "current · " : ""}${window.cwd} · ${window.binding} · v${window.hudVersion ?? "?"} (${window.runtimeStatus}) · ${usage}`);
 			}
 			if (report.shimRecursion) console.log("Warning: Codex executable resolves to the Codex HUD CLI itself.");
-			if (report.codexControlSocket === "dangling") console.log("Warning: The local Codex app-server control socket points to a missing file.");
+			if (report.codexControlSocket === "dangling") console.log("Warning: The local Codex app-server control socket points to a missing file. New HUD sessions will use --no-daemon; run `codex app-server daemon restart` after active sessions finish to repair the shared daemon.");
 			if (report.latestLaunchFailure) {
 				console.log(`Last startup failure: ${report.latestLaunchFailure.backend} · ${report.latestLaunchFailure.error}`);
 				console.log(`  ${report.latestLaunchFailure.cwd} · ${report.latestLaunchFailure.timestamp}`);

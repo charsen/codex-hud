@@ -15,7 +15,7 @@ import {
   isCmuxEnvironment,
   launchCmuxHud,
 } from './cmux.js'
-import { codexExitMessage, recordHudLaunchFailure } from './diagnostics.js'
+import { codexControlSocketState, codexExitMessage, recordHudLaunchFailure } from './diagnostics.js'
 import { readProcessTable } from './process-identity.js'
 import { findExecutable } from './process.js'
 import {
@@ -42,20 +42,59 @@ import {
 
 const CODEX_OPTIONS_WITH_VALUES = new Set([
   '-C',
+  '-a',
   '-c',
   '-i',
   '-m',
   '-p',
+  '--add-dir',
   '--ask-for-approval',
   '--cd',
   '--config',
   '--disable',
   '--enable',
+  '--env',
   '--image',
   '--local-provider',
   '--model',
   '--profile',
+  '--remote',
+  '--remote-auth-token-env',
   '--sandbox',
+])
+
+// Commands that open the interactive TUI and can share the app-server daemon.
+// Other top-level commands either refuse --no-daemon or do not use the HUD.
+const INTERACTIVE_DAEMON_COMMANDS = new Set(['fork', 'resume'])
+const CODEX_TOP_LEVEL_COMMANDS = new Set([
+  'agents',
+  'app',
+  'app-server',
+  'apply',
+  'archive',
+  'cloud',
+  'completion',
+  'debug',
+  'delete',
+  'doctor',
+  'exec',
+  'exec-server',
+  'features',
+  'fork',
+  'help',
+  'login',
+  'logout',
+  'mcp',
+  'migrate-nfs-db',
+  'migrate-rollouts',
+  'plugin',
+  'queue',
+  'remote-control',
+  'resume',
+  'review',
+  'sandbox',
+  'unarchive',
+  'update',
 ])
 
 function removeFile(filePath: string): void {
@@ -86,6 +125,41 @@ function resumeCommandIndex(args: string[]): number {
 
 export function isResumeInvocation(args: string[]): boolean {
   return resumeCommandIndex(args) >= 0
+}
+
+function supportsNoDaemonFallback(args: string[]): boolean {
+  for (let index = 0; index < args.length; index += 1) {
+    const argument = args[index]
+    if (argument === '--') {
+      return true
+    }
+    if (
+      argument === '--cloud'
+      || argument === '--no-daemon'
+      || argument === '--remote'
+      || argument.startsWith('--remote=')
+      || argument === '--remote-auth-token-env'
+      || argument.startsWith('--remote-auth-token-env=')
+    ) {
+      return false
+    }
+    if (CODEX_OPTIONS_WITH_VALUES.has(argument)) {
+      index += 1
+      continue
+    }
+    if (argument.startsWith('-')) {
+      continue
+    }
+    return !CODEX_TOP_LEVEL_COMMANDS.has(argument) || INTERACTIVE_DAEMON_COMMANDS.has(argument)
+  }
+  return true
+}
+
+export function codexLaunchArgs(args: string[], env: NodeJS.ProcessEnv = process.env): string[] {
+  if (codexControlSocketState(env) !== 'dangling' || !supportsNoDaemonFallback(args)) {
+    return args
+  }
+  return ['--no-daemon', ...args]
 }
 
 export function explicitResumeSessionId(args: string[]): string | null {
@@ -186,12 +260,16 @@ export function runtimePaths(): { cliPath: string, renderCliPath: string } {
 export async function launchCodex(options: LaunchOptions): Promise<LaunchResult> {
   const env = options.env ?? process.env
   const backend = options.backend ?? 'auto'
+  const codexArgs = codexLaunchArgs(options.codexArgs, env)
+  if (codexArgs !== options.codexArgs) {
+    process.stderr.write('Codex HUD: the Codex app-server control socket is stale; starting this session with --no-daemon. Existing sessions are left untouched.\n')
+  }
   const codex = findExecutable('codex', env)
   if (!codex) {
     throw new Error('Codex executable not found. Install @openai/codex or set CODEX_HUD_CODEX_BIN.')
   }
   const runDirect = (): LaunchResult => {
-    const result = spawnSync(codex, options.codexArgs, { cwd: options.cwd, env, stdio: 'inherit' })
+    const result = spawnSync(codex, codexArgs, { cwd: options.cwd, env, stdio: 'inherit' })
     return {
       backend: 'none',
       sessionName: null,
@@ -206,7 +284,7 @@ export async function launchCodex(options: LaunchOptions): Promise<LaunchResult>
   const paths = runtimePaths()
   const launchedAfter = new Date()
   const bindingPath = createSessionBindingPath(options.cwd, env)
-  const allowModifiedSession = isResumeInvocation(options.codexArgs)
+  const allowModifiedSession = isResumeInvocation(codexArgs)
 
   if (!env.TMUX && !options.detached && (backend === 'auto' || backend === 'cmux') && isCmuxEnvironment(env)) {
     const cmux = findExecutable('cmux', env)
@@ -250,7 +328,7 @@ export async function launchCodex(options: LaunchOptions): Promise<LaunchResult>
     const disposeTerminationCleanup = installTerminationCleanup(cleanup)
     try {
       const exitCode = await runCodexChild(
-        options.codexArgs,
+        codexArgs,
         null,
         false,
         options.cwd,
@@ -289,7 +367,7 @@ export async function launchCodex(options: LaunchOptions): Promise<LaunchResult>
       cwd: options.cwd,
       cliPath: paths.cliPath,
       renderCliPath: paths.renderCliPath,
-      codexArgs: options.codexArgs,
+      codexArgs,
       height: options.height,
       detached: options.detached,
       launchedAfter,
@@ -309,7 +387,7 @@ export async function launchCodex(options: LaunchOptions): Promise<LaunchResult>
         '--session-binding',
         bindingPath,
         '--',
-        ...options.codexArgs,
+        ...codexArgs,
       ], { cwd: options.cwd, env, stdio: 'inherit' })
       if (hud.hudPaneId) {
         runner.run(['kill-pane', '-t', hud.hudPaneId])

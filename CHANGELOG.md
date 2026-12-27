@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- When the Codex app-server control socket target has been removed while the old daemon still runs, start HUD-managed interactive sessions with `--no-daemon` so they use an embedded app-server without interrupting existing sessions. Report the fallback and shared-daemon repair command in diagnostics.
+- Treat current Codex top-level non-interactive commands and option values as pass-through so `queue`, `exec-server`, `doctor`, `-a`, `--add-dir`, `--env`, `--enable`, `--disable`, image, and remote options are not misread or wrapped by the HUD.
+
+---
+
+### 修复
+
+- Codex app-server 控制 socket 目标被清理但旧 daemon 仍在运行时，HUD 管理的交互式会话自动使用 `--no-daemon` 启动独立嵌入式 app-server，不打断已有会话；诊断信息提示回退状态与共享 daemon 修复命令。
+- 补齐当前 Codex 顶层非交互命令及带值选项的直通解析，避免 `queue`、`exec-server`、`doctor`、`-a`、`--add-dir`、`--env`、`--enable`、`--disable`、图片和远程选项被误判或包进 HUD。
+
 ## 0.11.0 - 2026-12-13
 
 ### Fixed

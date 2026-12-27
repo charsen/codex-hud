@@ -374,6 +374,11 @@ Common cases:
 If Codex exits during startup in a HUD-managed tmux window, the original terminal
 shows the Codex exit status. Run `codex --no-hud` to see the native error and
 `codex-hud doctor` to check for a dangling local app-server control socket.
+When that control socket target has been removed (for example by `/tmp` cleanup
+or a reboot) while the old daemon is still alive, HUD-managed interactive
+launches automatically add `--no-daemon`. The new session then uses its own
+embedded app-server without interrupting existing sessions. Once the active
+sessions finish, run `codex app-server daemon restart` to repair the shared daemon.
 
 For a HUD stuck on an older conversation, repair its confirmed binding with
 `codex-hud bind --session-binding <binding-file> --session-id <root-UUID> --cwd <project>`.

@@ -1,5 +1,9 @@
 # Notes
 
+## 2026-12-27
+
+- Symptom: Codex launches fail with `app-server control socket points to a missing file`, then succeed after a daemon restart. Cause: Codex links `~/.codex/app-server-control/app-server-control.sock` to `/private/tmp/codex-daemon-<uid>/...`; external `/tmp` cleanup or a reboot removes the target while the daemon process keeps the unlinked socket open. Fix: detach from the shared daemon only for that launch by prepending Codex's `--no-daemon` when the socket is dangling, preserving existing sessions; doctor points to `codex app-server daemon restart` for later repair. Also align top-level non-interactive commands and option-with-value parsing so HUD does not wrap `queue`/`exec`/`doctor` or misread `-a`, `--add-dir`, `--env`, and remote options.
+
 ## 2026-12-16
 
 - A detached tmux client can leave its Codex process alive. A second client resuming that same confirmed root used to show an ownership warning. Keep the original binding and allow an explicit resume ID or the resume process’s own TUI evidence to confirm the same root. Ordinary discovery and manual binds still reject claimed roots.

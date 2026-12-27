@@ -6,6 +6,7 @@ import process from 'node:process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { readLatestHudLaunchFailure } from './diagnostics.js'
 import {
+  codexLaunchArgs,
   explicitResumeSessionId,
   installTerminationCleanup,
   isResumeInvocation,
@@ -110,8 +111,53 @@ describe('non-interfering launcher', () => {
   it('distinguishes resume flows from ordinary new sessions', () => {
     expect(isResumeInvocation(['resume', '--last'])).toBe(true)
     expect(isResumeInvocation(['--model', 'gpt-test', 'resume', '--last'])).toBe(true)
+    expect(isResumeInvocation(['--remote', 'unix:///tmp/other.sock', 'resume', '--last'])).toBe(true)
     expect(isResumeInvocation(['Implement resume support'])).toBe(false)
     expect(isResumeInvocation([])).toBe(false)
+  })
+
+  it('uses an embedded app-server when the shared daemon control socket is dangling', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-dangling-daemon-'))
+    directories.push(root)
+    const control = path.join(root, 'app-server-control')
+    fs.mkdirSync(control)
+    fs.symlinkSync(path.join(root, 'missing.sock'), path.join(control, 'app-server-control.sock'))
+    const env = { ...process.env, CODEX_HOME: root }
+
+    expect(codexLaunchArgs([], env)).toEqual(['--no-daemon'])
+    expect(codexLaunchArgs(['fix the bug'], env)).toEqual(['--no-daemon', 'fix the bug'])
+    expect(codexLaunchArgs(['resume', '--last'], env)).toEqual(['--no-daemon', 'resume', '--last'])
+    expect(codexLaunchArgs(['--model', 'gpt-test', 'fork', '--last'], env)).toEqual(['--no-daemon', '--model', 'gpt-test', 'fork', '--last'])
+    expect(codexLaunchArgs(['--no-daemon', 'resume', '--last'], env)).toEqual(['--no-daemon', 'resume', '--last'])
+    expect(codexLaunchArgs(['--remote', 'unix:///tmp/other.sock'], env)).toEqual(['--remote', 'unix:///tmp/other.sock'])
+    expect(codexLaunchArgs(['--cloud', 'hello'], env)).toEqual(['--cloud', 'hello'])
+    expect(codexLaunchArgs(['queue', 'hello'], env)).toEqual(['queue', 'hello'])
+    expect(codexLaunchArgs(['exec', 'hello'], env)).toEqual(['exec', 'hello'])
+    expect(codexLaunchArgs(['--', 'plugin'], env)).toEqual(['--no-daemon', '--', 'plugin'])
+  })
+
+  it('passes --no-daemon to Codex on launch without touching a healthy daemon', async () => {
+    const { cwd, env, output } = fixture()
+    const control = path.join(env.CODEX_HOME!, 'app-server-control')
+    fs.mkdirSync(control, { recursive: true })
+    fs.symlinkSync(path.join(env.CODEX_HOME!, 'missing.sock'), path.join(control, 'app-server-control.sock'))
+    const warn = vi.spyOn(process.stderr, 'write').mockReturnValue(true)
+    try {
+      const result = await launchCodex({
+        cwd,
+        env,
+        codexArgs: ['--dangerously-bypass-approvals-and-sandbox'],
+        height: 8,
+        detached: false,
+        noHud: false,
+      })
+      expect(result).toMatchObject({ backend: 'none', exitCode: 23 })
+      expect(fs.readFileSync(output, 'utf8')).toBe('--no-daemon\n--dangerously-bypass-approvals-and-sandbox\n')
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('--no-daemon'))
+    }
+    finally {
+      warn.mockRestore()
+    }
   })
 
   it('waits until a real tmux client is attached before starting interactive Codex', () => {

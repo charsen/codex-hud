@@ -338,7 +338,7 @@ async function main(args = process.argv.slice(2)): Promise<void> {
       if (report.shimRecursion)
         console.log('Warning: Codex executable resolves to the Codex HUD CLI itself.')
       if (report.codexControlSocket === 'dangling')
-        console.log('Warning: The local Codex app-server control socket points to a missing file.')
+        console.log('Warning: The local Codex app-server control socket points to a missing file. New HUD sessions will use --no-daemon; run `codex app-server daemon restart` after active sessions finish to repair the shared daemon.')
       if (report.latestLaunchFailure) {
         console.log(`Last startup failure: ${report.latestLaunchFailure.backend} · ${report.latestLaunchFailure.error}`)
         console.log(`  ${report.latestLaunchFailure.cwd} · ${report.latestLaunchFailure.timestamp}`)
