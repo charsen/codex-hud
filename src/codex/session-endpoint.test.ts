@@ -10,6 +10,8 @@ import {
   findCodexStateDatabase,
   inspectCodexLogSchema,
   isOfficialOpenAIEndpoint,
+  parseTuiLogLatestThread,
+  parseTuiLogStartupWindow,
   resolveOwnedProcessSession,
   resolveProcessEndpoint,
   resolveSessionEndpoint,
@@ -401,6 +403,136 @@ describe('session endpoint resolution', () => {
     fs.writeFileSync(peer, '')
     fs.utimesSync(peer, 1400.07, 1400.07)
     expect(inspect(true)).toBeNull()
+  })
+
+  it('parses the startup pair from Codex per-process TUI logs', () => {
+    const connected = '2026-12-27T13:13:19.971389Z DEBUG connected app-server platform has_platform_family=true'
+    const frame = '2026-12-27T13:13:20.026557Z  INFO tui startup initial frame scheduled duration_ms=129'
+    expect(parseTuiLogStartupWindow(`${connected}\n${frame}\n`)).toEqual({
+      start: Date.parse('2026-12-27T13:13:19.971Z'),
+      end: Date.parse('2026-12-27T13:13:20.026Z'),
+    })
+    expect(parseTuiLogStartupWindow(`${frame}\n${connected}\n`)).toBeNull()
+    expect(parseTuiLogStartupWindow(`${connected}\n2026-12-27T13:13:21.000000Z  INFO tui startup initial frame scheduled\n`)).toBeNull()
+  })
+
+  it('resolves a shared-daemon resume picker from its own per-process TUI log', () => {
+    const home = codexHomeWithLogs([])
+    const id = '00000000-0000-4000-8000-000000000001'
+    const startedAt = Date.parse('2026-12-27T13:13:15.000Z')
+    const logDirectory = path.join(home, 'log', 'tui')
+    fs.mkdirSync(logDirectory, { recursive: true })
+    const logPath = path.join(logDirectory, 'launch.log')
+    fs.writeFileSync(logPath, [
+      '2026-12-27T13:13:19.971389Z DEBUG connected app-server platform has_platform_family=true',
+      '2026-12-27T13:13:20.026557Z  INFO tui startup initial frame scheduled duration_ms=129',
+    ].join('\n'))
+    const capabilityDirectory = path.join(home, 'tui-thread-reference-capabilities')
+    fs.mkdirSync(capabilityDirectory)
+    const capability = path.join(capabilityDirectory, id)
+    fs.writeFileSync(capability, '')
+    const markerAt = Date.parse('2026-12-27T13:13:20.019Z') / 1000
+    fs.utimesSync(capability, markerAt, markerAt)
+    const rollout = path.join(home, 'rollout-shared.jsonl')
+    fs.writeFileSync(rollout, '')
+    addStateThreads(home, [{ id, rolloutPath: rollout, cwd: home }])
+    const root = { ...fakeProcess(51001, 1), startedAt }
+    const table = new Map([[root.pid, root]])
+    const inspect = (paths: string[], process = root) => resolveOwnedProcessSession(
+      process,
+      home,
+      { CODEX_HOME: home },
+      new Map([[process.pid, process]]),
+      true,
+      () => paths,
+    )
+
+    expect(inspect([])).toBeNull()
+    expect(inspect([logPath])).toMatchObject({ status: 'confirmed', source: 'tui', sessionId: id, rolloutPath: rollout })
+    const replacement = { ...root, startedAt: Date.parse('2026-12-27T13:13:21.000Z') }
+    expect(inspect([logPath], replacement)).toBeNull()
+    expect(table.get(root.pid)).toBe(root)
+  })
+
+  it('keeps per-process TUI log ownership when the SQLite log database is absent', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-tui-file-only-'))
+    directories.push(home)
+    const id = '00000000-0000-4000-8000-000000000002'
+    const startedAt = Date.parse('2026-12-27T13:13:15.000Z')
+    const logDirectory = path.join(home, 'log', 'tui')
+    fs.mkdirSync(logDirectory, { recursive: true })
+    const logPath = path.join(logDirectory, 'launch.log')
+    fs.writeFileSync(logPath, [
+      '2026-12-27T13:13:19.971389Z DEBUG connected app-server platform has_platform_family=true',
+      '2026-12-27T13:13:20.026557Z  INFO tui startup initial frame scheduled duration_ms=129',
+    ].join('\n'))
+    const capabilityDirectory = path.join(home, 'tui-thread-reference-capabilities')
+    fs.mkdirSync(capabilityDirectory)
+    const capability = path.join(capabilityDirectory, id)
+    fs.writeFileSync(capability, '')
+    const markerAt = Date.parse('2026-12-27T13:13:20.019Z') / 1000
+    fs.utimesSync(capability, markerAt, markerAt)
+    const rollout = path.join(home, 'rollout-shared.jsonl')
+    fs.writeFileSync(rollout, '')
+    addStateThreads(home, [{ id, rolloutPath: rollout, cwd: home }])
+    const root = { ...fakeProcess(51001, 1), startedAt }
+
+    expect(findCodexLogDatabase(home)).toBeNull()
+    expect(resolveOwnedProcessSession(
+      root,
+      home,
+      { CODEX_HOME: home },
+      new Map([[root.pid, root]]),
+      true,
+      () => [logPath],
+    )).toMatchObject({ status: 'confirmed', source: 'tui', sessionId: id, rolloutPath: rollout })
+  })
+
+  it('reads only structured active-transcript thread ids from TUI log tails', () => {
+    const id = '00000000-0000-4000-8000-000000000003'
+    const content = [
+      `2026-12-27T13:13:20.078128Z DEBUG loading older transcript history page thread_id=${id} cursor={"requestedThreadId":"${id}"}`,
+      '2026-12-27T13:13:31.694812Z TRACE push_delta: "thread_id=00000000-0000-4000-8000-000000000004"',
+    ].join('\n')
+    expect(parseTuiLogLatestThread(content)).toEqual({
+      id,
+      observedAt: Date.parse('2026-12-27T13:13:20.078Z'),
+    })
+    expect(parseTuiLogLatestThread('2026-12-27T13:13:20.078128Z TRACE push_delta: "thread_id=00000000-0000-4000-8000-000000000004"')).toBeNull()
+  })
+
+  it('follows an in-process transcript switch from the TUI log without SQLite TUI rows', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-tui-switch-'))
+    directories.push(home)
+    const originalId = '00000000-0000-4000-8000-000000000005'
+    const nextId = '00000000-0000-4000-8000-000000000006'
+    const startedAt = Date.parse('2026-12-27T12:00:00.000Z')
+    const logDirectory = path.join(home, 'log', 'tui')
+    fs.mkdirSync(logDirectory, { recursive: true })
+    const logPath = path.join(logDirectory, 'launch.log')
+    fs.writeFileSync(logPath, [
+      '2026-12-27T12:00:01.000000Z DEBUG connected app-server platform has_platform_family=true',
+      '2026-12-27T12:00:01.020000Z  INFO tui startup initial frame scheduled duration_ms=20',
+      `2026-12-27T12:00:01.030000Z DEBUG loading older transcript history page thread_id=${originalId} cursor={"requestedThreadId":"${originalId}"}`,
+      `2026-12-27T12:30:00.000000Z DEBUG loading older transcript history page thread_id=${nextId} cursor={"requestedThreadId":"${nextId}"}`,
+    ].join('\n'))
+    const rolloutOriginal = path.join(home, 'original.jsonl')
+    const rolloutNext = path.join(home, 'next.jsonl')
+    fs.writeFileSync(rolloutOriginal, '')
+    fs.writeFileSync(rolloutNext, '')
+    addStateThreads(home, [
+      { id: originalId, rolloutPath: rolloutOriginal, cwd: home },
+      { id: nextId, rolloutPath: rolloutNext, cwd: home },
+    ])
+    const root = { ...fakeProcess(51001, 1), startedAt }
+    expect(resolveOwnedProcessSession(
+      root,
+      home,
+      { CODEX_HOME: home },
+      new Map([[root.pid, root]]),
+      false,
+      () => [logPath],
+    )).toMatchObject({ status: 'confirmed', source: 'tui', sessionId: nextId, rolloutPath: rolloutNext })
   })
 
   it('finds evidence in the npm child family without borrowing adjacent windows', () => {

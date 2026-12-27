@@ -1,5 +1,6 @@
 // @env node
 import type { LiveProcess } from '../runtime/process-identity.js'
+import { Buffer } from 'node:buffer'
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -29,6 +30,7 @@ const CACHE_MAX_AGE_MS = 30 * 60_000
 const CACHE_MAX_ENTRIES = 256
 const DATABASE_CACHE_MS = 30_000
 const DATABASE_CACHE_MAX_ENTRIES = 32
+const TUI_LOG_PATH_CACHE_MS = 60_000
 const STORED_ENDPOINT_MAX_AGE_MS = 30 * 24 * 60 * 60_000
 const STORED_ENDPOINT_MAX_ENTRIES = 256
 const STORED_ENDPOINT_MAX_BYTES = 4 * 1024
@@ -39,6 +41,7 @@ const WEBSOCKET_CONNECTED = 'successfully connected to websocket: '
 
 const endpointCache = new Map<string, { at: number, value: SessionEndpoint | null }>()
 const databaseCache = new Map<string, { at: number, signature: number, value: string | null }>()
+const tuiLogPathCache = new Map<string, { at: number, paths: string[] }>()
 
 interface StoredEndpoint {
   version: 1
@@ -149,6 +152,7 @@ function writeStoredEndpoint(
 export function clearEndpointCaches(): void {
   endpointCache.clear()
   databaseCache.clear()
+  tuiLogPathCache.clear()
 }
 
 /**
@@ -331,6 +335,195 @@ function shellSql(value: string): string {
   return value.replaceAll('\'', '\'\'')
 }
 
+interface StartupWindow {
+  start: number
+  end: number
+}
+
+/** Parse the startup pair Codex writes to its per-process TUI log. */
+export function parseTuiLogStartupWindow(content: string): StartupWindow | null {
+  let connectedAt: number | null = null
+  for (const line of content.split(/\r?\n/)) {
+    const stamp = /^(\d{4}-\d{2}-\d{2}T\S+)\s+/.exec(line)
+    const observedAt = stamp ? Date.parse(stamp[1]!) : Number.NaN
+    if (!Number.isFinite(observedAt))
+      continue
+    if (line.includes('connected app-server platform')) {
+      connectedAt ??= observedAt
+      continue
+    }
+    if (connectedAt !== null && line.includes('tui startup initial frame scheduled')) {
+      return observedAt >= connectedAt && observedAt - connectedAt <= 1000
+        ? { start: connectedAt, end: observedAt }
+        : null
+    }
+  }
+  return null
+}
+
+const TUI_LOG_HEAD_BYTES = 64 * 1024
+
+function readTuiLogStartupWindow(filePath: string): StartupWindow | null {
+  let fd: number | null = null
+  try {
+    const stat = fs.statSync(filePath)
+    if (!stat.isFile() || stat.size === 0)
+      return null
+    const length = Math.min(stat.size, TUI_LOG_HEAD_BYTES)
+    const buffer = Buffer.allocUnsafe(length)
+    fd = fs.openSync(filePath, 'r')
+    const bytes = fs.readSync(fd, buffer, 0, length, 0)
+    return parseTuiLogStartupWindow(buffer.subarray(0, bytes).toString('utf8'))
+  }
+  catch {
+    return null
+  }
+  finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd)
+      }
+      catch {
+        // Closing a read-only diagnostics handle must not affect the HUD.
+      }
+    }
+  }
+}
+
+function canonicalPath(value: string): string {
+  try {
+    return fs.realpathSync.native(value)
+  }
+  catch {
+    return path.resolve(value)
+  }
+}
+
+/** Only logs currently held open by this Codex process are usable evidence. */
+export function openCodexTuiLogPaths(codexHome: string, pid: number): string[] {
+  const directory = canonicalPath(path.join(codexHome, 'log', 'tui'))
+  const cacheKey = `${directory}:${pid}`
+  const cached = tuiLogPathCache.get(cacheKey)
+  if (cached && Date.now() - cached.at < TUI_LOG_PATH_CACHE_MS)
+    return [...cached.paths]
+  const paths = new Set<string>()
+  const accept = (value: string): void => {
+    const candidate = canonicalPath(value)
+    if (candidate.endsWith('.log') && path.dirname(candidate) === directory)
+      paths.add(candidate)
+  }
+  if (process.platform === 'linux') {
+    try {
+      for (const fd of fs.readdirSync(`/proc/${pid}/fd`)) {
+        try {
+          accept(fs.readlinkSync(`/proc/${pid}/fd/${fd}`))
+        }
+        catch {
+          // File descriptors can close while the snapshot is being read.
+        }
+      }
+    }
+    catch {
+      tuiLogPathCache.delete(cacheKey)
+      return []
+    }
+    const result = [...paths]
+    tuiLogPathCache.set(cacheKey, { at: Date.now(), paths: result })
+    return [...result]
+  }
+  let lsof = 'lsof'
+  for (const candidate of ['/usr/sbin/lsof', '/usr/bin/lsof']) {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK)
+      lsof = candidate
+      break
+    }
+    catch {
+      // Try the next standard location before falling back to PATH.
+    }
+  }
+  const result = spawnSync(lsof, ['-a', '-p', String(pid), '-Fn'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    timeout: QUERY_TIMEOUT_MS,
+    maxBuffer: 1024 * 1024,
+  })
+  if (result.status !== 0 || typeof result.stdout !== 'string') {
+    tuiLogPathCache.delete(cacheKey)
+    return []
+  }
+  for (const line of result.stdout.split('\n')) {
+    if (line.startsWith('n'))
+      accept(line.slice(1))
+  }
+  const resultPaths = [...paths]
+  tuiLogPathCache.set(cacheKey, { at: Date.now(), paths: resultPaths })
+  return [...resultPaths]
+}
+
+const TUI_LATEST_THREAD = /^(\d{4}-\d{2}-\d{2}T\S+)\s+\S+\s+loading older transcript history page thread_id=([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b/i
+const TUI_LOG_TAIL_BYTES = 128 * 1024
+
+/** Parse the newest explicit active-transcript thread id from a TUI log tail. */
+export function parseTuiLogLatestThread(content: string): { id: string, observedAt: number } | null {
+  let latest: { id: string, observedAt: number } | null = null
+  for (const line of content.split(/\r?\n/)) {
+    const match = TUI_LATEST_THREAD.exec(line)
+    if (!match)
+      continue
+    const observedAt = Date.parse(match[1]!)
+    if (!Number.isFinite(observedAt))
+      continue
+    latest = { id: match[2]!.toLowerCase(), observedAt }
+  }
+  return latest
+}
+
+function readTuiLogLatestThread(filePath: string, startedAt: number): { id: string, observedAt: number } | null {
+  let fd: number | null = null
+  try {
+    const stat = fs.statSync(filePath)
+    if (!stat.isFile() || stat.size === 0)
+      return null
+    const length = Math.min(stat.size, TUI_LOG_TAIL_BYTES)
+    const buffer = Buffer.allocUnsafe(length)
+    fd = fs.openSync(filePath, 'r')
+    const bytes = fs.readSync(fd, buffer, 0, length, stat.size - length)
+    const latest = parseTuiLogLatestThread(buffer.subarray(0, bytes).toString('utf8'))
+    return latest && latest.observedAt >= startedAt - 1000 ? latest : null
+  }
+  catch {
+    return null
+  }
+  finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd)
+      }
+      catch {
+        // Closing a read-only diagnostics handle must not affect the HUD.
+      }
+    }
+  }
+}
+
+function uniqueCapabilityMarker(home: string, start: number, end: number): string | null {
+  const directory = path.join(home, 'tui-thread-reference-capabilities')
+  try {
+    const ids = fs.readdirSync(directory).filter((id) => {
+      if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id))
+        return false
+      const stat = fs.lstatSync(path.join(directory, id))
+      return stat.isFile() && stat.mtimeMs >= start && stat.mtimeMs < end + 1
+    })
+    return ids.length === 1 ? ids[0]! : null
+  }
+  catch {
+    // Older clients may not publish capability markers.
+    return null
+  }
+}
+
 export type OwnedProcessSession = { status: 'ambiguous' } | {
   status: 'confirmed'
   source: 'tui' | 'process'
@@ -343,36 +536,41 @@ export type OwnedProcessSession = { status: 'ambiguous' } | {
 // thread's capability marker between connecting and scheduling its first
 // frame. Require both events from the same PID and a unique marker inside
 // that interval. A recent rollout or a matching directory alone proves nothing.
-function resumedThread(home: string, logs: string, member: LiveProcess) {
-  const rows = query(logs, [
-    'SELECT ts * 1000 + ts_nanos / 1000000,',
-    'CASE WHEN feedback_log_body LIKE \'connected app-server platform%\' THEN \'connect\'',
-    'WHEN feedback_log_body LIKE \'tui startup initial frame scheduled%\' THEN \'frame\' END',
-    `FROM logs WHERE thread_id IS NULL AND ${processRange(member.pid)}`,
-    `AND ts > ${Math.floor(member.startedAt / 1000)} AND target = 'codex_tui::app::startup'`,
-    'ORDER BY ts, ts_nanos LIMIT 3;',
-  ].join(' ')).filter(Boolean)
-  if (rows.length !== 2 || !rows[0]?.endsWith('|connect') || !rows[1]?.endsWith('|frame'))
-    return null
-  const start = Number(rows[0].split('|')[0])
-  const end = Number(rows[1].split('|')[0])
-  if (!(end >= start && end - start <= 1000))
-    return null
-  const directory = path.join(home, 'tui-thread-reference-capabilities')
-  try {
-    const ids = fs.readdirSync(directory).filter((id) => {
-      if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id))
-        return false
-      const stat = fs.lstatSync(path.join(directory, id))
-      return stat.isFile() && stat.mtimeMs >= start && stat.mtimeMs < end + 1
-    })
-    if (ids.length === 1)
-      return { id: ids[0]!, observedAt: end, source: 'tui' }
+function resumedThread(
+  home: string,
+  logs: string | null,
+  member: LiveProcess,
+  tuiLogPaths: (codexHome: string, pid: number) => string[] = openCodexTuiLogPaths,
+) {
+  const rows = logs
+    ? query(logs, [
+        'SELECT ts * 1000 + ts_nanos / 1000000,',
+        'CASE WHEN feedback_log_body LIKE \'connected app-server platform%\' THEN \'connect\'',
+        'WHEN feedback_log_body LIKE \'tui startup initial frame scheduled%\' THEN \'frame\' END',
+        `FROM logs WHERE thread_id IS NULL AND ${processRange(member.pid)}`,
+        `AND ts > ${Math.floor(member.startedAt / 1000)} AND target = 'codex_tui::app::startup'`,
+        'ORDER BY ts, ts_nanos LIMIT 3;',
+      ].join(' ')).filter(Boolean)
+    : []
+  let window: StartupWindow | null = rows.length === 2 && rows[0]?.endsWith('|connect') && rows[1]?.endsWith('|frame')
+    ? { start: Number(rows[0].split('|')[0]), end: Number(rows[1].split('|')[0]) }
+    : null
+  if (window && !(window.end >= window.start && window.end - window.start <= 1000))
+    window = null
+  if (!window) {
+    for (const logPath of tuiLogPaths(home, member.pid)) {
+      const candidate = readTuiLogStartupWindow(logPath)
+      if (!candidate || candidate.start < member.startedAt - 1000)
+        continue
+      if (window && (window.start !== candidate.start || window.end !== candidate.end))
+        return null
+      window = candidate
+    }
   }
-  catch {
-    // Older clients may not publish capability markers.
-  }
-  return null
+  if (!window)
+    return null
+  const id = uniqueCapabilityMarker(home, window.start, window.end)
+  return id ? { id, observedAt: window.end, source: 'tui' } : null
 }
 
 /** Find thread evidence emitted by this launch's Codex processes. */
@@ -382,11 +580,12 @@ export function resolveOwnedProcessSession(
   env: NodeJS.ProcessEnv = process.env,
   table = readProcessTable() as ReadonlyMap<number, LiveProcess> | null,
   resumePicker = false,
+  tuiLogPaths: (codexHome: string, pid: number) => string[] = openCodexTuiLogPaths,
 ): OwnedProcessSession | null {
   const home = getCodexHome(env)
   const logs = findCodexLogDatabase(home)
   const state = findCodexStateDatabase(home)
-  if (!logs || !state || !table || !isSameProcess(codex, table.get(codex.pid)))
+  if (!state || !table || !isSameProcess(codex, table.get(codex.pid)))
     return null
 
   // The npm launcher and the native Codex process can have separate PIDs.
@@ -406,15 +605,17 @@ export function resolveOwnedProcessSession(
     // rows from an earlier process that could have used the same PID.
     `(${processRange(member.pid)} AND ts > ${Math.floor(member.startedAt / 1_000)})`
   )).join(' OR ')
-  const rows = query(logs, [
-    'SELECT printf(\'%s|%d|%d|%s\', thread_id, ts, ts_nanos,',
-    '             CASE WHEN target LIKE \'codex_tui::%\' THEN \'tui\' ELSE \'process\' END)',
-    '  FROM logs',
-    ' WHERE thread_id IS NOT NULL',
-    `   AND (${ranges})`,
-    ' ORDER BY ts DESC, ts_nanos DESC, id DESC',
-    ' LIMIT 128;',
-  ].join('\n'), QUERY_TIMEOUT_MS)
+  const rows = logs
+    ? query(logs, [
+        'SELECT printf(\'%s|%d|%d|%s\', thread_id, ts, ts_nanos,',
+        '             CASE WHEN target LIKE \'codex_tui::%\' THEN \'tui\' ELSE \'process\' END)',
+        '  FROM logs',
+        ' WHERE thread_id IS NOT NULL',
+        `   AND (${ranges})`,
+        ' ORDER BY ts DESC, ts_nanos DESC, id DESC',
+        ' LIMIT 128;',
+      ].join('\n'), QUERY_TIMEOUT_MS)
+    : []
   const evidence = rows.flatMap((row) => {
     const [id, seconds, nanos, source] = row.split('|')
     const observedAt = Number(seconds) * 1000 + Math.floor(Number(nanos) / 1_000_000)
@@ -422,9 +623,24 @@ export function resolveOwnedProcessSession(
       ? [{ id, observedAt, source }]
       : []
   })
+  if (evidence.length === 0 || evidence.every(item => item.source !== 'tui')) {
+    const fileEvidence = new Map<string, { id: string, observedAt: number, source: 'tui' }>()
+    for (const member of family.values()) {
+      for (const logPath of tuiLogPaths(home, member.pid)) {
+        const latest = readTuiLogLatestThread(logPath, member.startedAt)
+        if (!latest)
+          continue
+        const previous = fileEvidence.get(latest.id)
+        if (!previous || latest.observedAt > previous.observedAt)
+          fileEvidence.set(latest.id, { ...latest, source: 'tui' })
+      }
+    }
+    evidence.push(...fileEvidence.values())
+    evidence.sort((left, right) => right.observedAt - left.observedAt)
+  }
   if (resumePicker && evidence.length === 0) {
     for (const member of family.values()) {
-      const selected = resumedThread(home, logs, member)
+      const selected = resumedThread(home, logs, member, tuiLogPaths)
       if (selected)
         evidence.push(selected)
     }
