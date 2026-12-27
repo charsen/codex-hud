@@ -373,6 +373,10 @@ codex-hud hud-version
 
 如果 HUD 管理的 tmux 窗口在启动时退出，原终端会显示 Codex 的退出码。
 运行 `codex --no-hud` 可查看原生错误，`codex-hud doctor` 会检查本地 app-server 的控制 socket 是否指向丢失的文件。
+当控制 socket 目标被清理（例如 `/tmp` 清理或重启）但旧 daemon 仍在运行时，
+HUD 管理的交互式启动会自动追加 `--no-daemon`，让新会话使用独立的嵌入式
+app-server，不打断已有会话。等活动中的会话结束后，运行
+`codex app-server daemon restart` 修复共享 daemon。
 
 HUD 停留在旧会话时，确认该 HUD renderer 的绑定文件，再执行
 `codex-hud bind --session-binding <绑定文件> --session-id <主会话UUID> --cwd <项目目录>`。

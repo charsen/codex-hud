@@ -23,6 +23,7 @@ describe('hud launch diagnostics', () => {
     fs.symlinkSync(path.join(home, 'missing.sock'), path.join(directory, 'app-server-control.sock'))
     expect(codexControlSocketState(env)).toBe('dangling')
     expect(codexExitMessage(23, env)).toContain('control socket points to a missing file')
+    expect(codexExitMessage(23, env)).toContain('--no-daemon')
     expect(codexExitMessage(23, env)).not.toContain(home)
   })
 

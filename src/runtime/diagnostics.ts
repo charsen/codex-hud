@@ -29,7 +29,7 @@ export function codexControlSocketState(env: NodeJS.ProcessEnv = process.env): '
 export function codexExitMessage(code: number, env: NodeJS.ProcessEnv = process.env): string {
   const controlSocket = codexControlSocketState(env)
   if (controlSocket === 'dangling') {
-    return `Codex exited with status ${code}. The local Codex app-server control socket points to a missing file. Restart the Codex daemon after saving active sessions.`
+    return `Codex exited with status ${code}. The local Codex app-server control socket points to a missing file. Retry with --no-daemon, or restart the Codex daemon after saving active sessions.`
   }
   return `Codex exited with status ${code}. Use codex --no-hud to see the native error.`
 }
