@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## 0.11.1 - 2026-12-27
+
 ### Fixed
 
 - When the Codex app-server control socket target has been removed while the old daemon still runs, start HUD-managed interactive sessions with `--no-daemon` so they use an embedded app-server without interrupting existing sessions. Report the fallback and shared-daemon repair command in diagnostics.
