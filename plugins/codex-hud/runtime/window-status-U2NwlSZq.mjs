@@ -1934,7 +1934,7 @@ function shellCommand(command, args) {
 
 //#endregion
 //#region package.json
-var version = "0.11.1";
+var version = "0.11.2";
 
 //#endregion
 //#region src/version.ts
@@ -8379,4 +8379,4 @@ function summarizeWindowUsage(usage, hiddenReason) {
 
 //#endregion
 export { readLatestLoggedRateLimits as $, resizeHudPane as A, normalizedPath as B, createTmuxRunner as C, hudRenderHeight as D, desiredPaneHeight as E, claimedByAnotherWindow as F, verifiedBindingProcess as G, sessionClaimGuard as H, createLiveBindingResolver as I, findActiveSession as J, waitForNewRootSession as K, createSessionBindingPath as L, BINDING_FILE_PATTERN as M, LATE_DISCOVERY_GRACE_MS as N, readCmuxPaneGeometry as O, acquireSessionDiscoveryLock as P, persistRolloutRateLimits as Q, findLateRootSession as R, createPrivateTmuxSocketPath as S, getLegacyStateDirectory as St, launchNewTmuxSession as T, snapshotRootSessions as U, readSessionBinding as V, updateSessionBinding as W, RolloutParser as X, readSessionCandidate as Y, inspectLoggedRateLimitTargets as Z, canRefreshTmuxWindow as _, processDescendsFrom as _t, runtimeFingerprint as a, refreshAccountUsage as at, reclaimHudState as b, getConfigPath as bt, truncateAnsi as c, findExecutable as ct, loadConfig as d, resolveUsageAccess as dt, readCachedConfiguredExternalUsage as et, reloadConfig as f, findCodexLogDatabase as ft, DEFAULT_GENERAL_EXTERNAL_USAGE_QUERY as g, isSameProcess as gt, DEFAULT_CONFIG as h, resolveSessionEndpoint as ht, runtimeFiles as i, readCachedAccountUsage as it, settleCmuxPaneHeight as j, resizeCmuxPane as k, visibleWidth as l, shellCommand as lt, rawConfigVersion as m, isOfficialOpenAIEndpoint as mt, summarizeWindowUsage as n, resolveUsageData as nt, buildHudState as o, selectAccountUsage as ot, applyConfigMigrations as p, inspectCodexLogSchema as pt, writeSessionBinding as q, watchWindowStatus as r, inspectAccountUsage as rt, renderHud as s, HUD_VERSION as st, readWindowStatus as t, readConfiguredExternalUsage as tt, sliceAnsi as u, shellQuote as ut, identifyLegacyRendererVersion as v, readProcessTable as vt, launchInsideTmux as w, refreshTmuxWindows as x, getHudStateDirectory as xt, inspectTmuxWindows as y, getCodexHome as yt, findRootSessionById as z };
-//# sourceMappingURL=window-status-9DCoUSc9.mjs.map
+//# sourceMappingURL=window-status-U2NwlSZq.mjs.map
